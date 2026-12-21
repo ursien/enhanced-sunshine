@@ -4,6 +4,7 @@
  */
 // standard includes
 #include <cmath>
+#include <cstring>
 
 // platform includes
 #include <d3dcompiler.h>
@@ -49,6 +50,151 @@ static void free_frame(AVFrame *frame) {
 using frame_t = util::safe_ptr<AVFrame, free_frame>;
 
 namespace platf::dxgi {
+
+  namespace {
+    inline uint64_t luid_to_u64(const LUID &luid) {
+      return (static_cast<uint64_t>(static_cast<uint32_t>(luid.HighPart)) << 32) |
+             static_cast<uint64_t>(luid.LowPart);
+    }
+
+    size_t bytes_per_pixel_for_format(DXGI_FORMAT fmt) {
+      switch (fmt) {
+        case DXGI_FORMAT_R16G16B16A16_FLOAT:
+        case DXGI_FORMAT_R16G16B16A16_UNORM:
+        case DXGI_FORMAT_R16G16B16A16_TYPELESS:
+          return 8;
+        case DXGI_FORMAT_B8G8R8A8_UNORM:
+        case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
+        case DXGI_FORMAT_B8G8R8A8_TYPELESS:
+        case DXGI_FORMAT_B8G8R8X8_UNORM:
+        case DXGI_FORMAT_B8G8R8X8_UNORM_SRGB:
+        case DXGI_FORMAT_B8G8R8X8_TYPELESS:
+        case DXGI_FORMAT_R8G8B8A8_UNORM:
+        case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
+        case DXGI_FORMAT_R8G8B8A8_TYPELESS:
+        case DXGI_FORMAT_R10G10B10A2_UNORM:
+        case DXGI_FORMAT_R10G10B10A2_TYPELESS:
+          return 4;
+        default:
+          return 0;
+      }
+    }
+
+    adapter_t find_adapter_by_luid(uint64_t target_luid) {
+      if (target_luid == 0) {
+        return {};
+      }
+
+      factory1_t local_factory;
+      const auto status = CreateDXGIFactory1(IID_IDXGIFactory1, (void **) &local_factory);
+      if (FAILED(status)) {
+        BOOST_LOG(error) << "Failed to create DXGIFactory1 for adapter lookup [0x"sv << util::hex(status).to_string_view() << ']';
+        return {};
+      }
+
+      adapter_t::pointer adapter_p = nullptr;
+      for (UINT i = 0; SUCCEEDED(local_factory->EnumAdapters1(i, &adapter_p)); ++i) {
+        adapter_t candidate {adapter_p};
+        DXGI_ADAPTER_DESC1 desc {};
+        if (FAILED(candidate->GetDesc1(&desc))) {
+          continue;
+        }
+        if (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) {
+          continue;
+        }
+        if (luid_to_u64(desc.AdapterLuid) == target_luid) {
+          return candidate;
+        }
+      }
+
+      return {};
+    }
+
+    bool is_codec_supported_for_adapter_desc(
+      const DXGI_ADAPTER_DESC1 &adapter_desc,
+      std::string_view name,
+      const ::video::config_t &config
+    ) {
+      if (adapter_desc.VendorId == 0x1002) {  // AMD
+        // If it's not an AMF encoder, it's not compatible with an AMD GPU
+        if (!boost::algorithm::ends_with(name, "_amf")) {
+          return false;
+        }
+
+        // Perform AMF version checks if we're using an AMD GPU. This check is placed in display_vram_t
+        // to avoid hitting the display_ram_t path which uses software encoding and doesn't touch AMF.
+        HMODULE amfrt = LoadLibraryW(AMF_DLL_NAME);
+        if (amfrt) {
+          auto unload_amfrt = util::fail_guard([amfrt]() {
+            FreeLibrary(amfrt);
+          });
+
+          auto fnAMFQueryVersion = (AMFQueryVersion_Fn) GetProcAddress(amfrt, AMF_QUERY_VERSION_FUNCTION_NAME);
+          if (fnAMFQueryVersion) {
+            amf_uint64 version;
+            auto result = fnAMFQueryVersion(&version);
+            if (result == AMF_OK) {
+              if (config.videoFormat == 2 && version < AMF_MAKE_FULL_VERSION(1, 4, 30, 0)) {
+                // AMF 1.4.30 adds ultra low latency mode for AV1. Don't use AV1 on earlier versions.
+                // This corresponds to driver version 23.5.2 (23.10.01.45) or newer.
+                BOOST_LOG(warning) << "AV1 encoding is disabled on AMF version "sv
+                                   << AMF_GET_MAJOR_VERSION(version) << '.'
+                                   << AMF_GET_MINOR_VERSION(version) << '.'
+                                   << AMF_GET_SUBMINOR_VERSION(version) << '.'
+                                   << AMF_GET_BUILD_VERSION(version);
+                BOOST_LOG(warning) << "If your AMD GPU supports AV1 encoding, update your graphics drivers!"sv;
+                return false;
+              } else if (config.dynamicRange && version < AMF_MAKE_FULL_VERSION(1, 4, 23, 0)) {
+                // Older versions of the AMD AMF runtime can crash when fed P010 surfaces.
+                // Fail if AMF version is below 1.4.23 where HEVC Main10 encoding was introduced.
+                // AMF 1.4.23 corresponds to driver version 21.12.1 (21.40.11.03) or newer.
+                BOOST_LOG(warning) << "HDR encoding is disabled on AMF version "sv
+                                   << AMF_GET_MAJOR_VERSION(version) << '.'
+                                   << AMF_GET_MINOR_VERSION(version) << '.'
+                                   << AMF_GET_SUBMINOR_VERSION(version) << '.'
+                                   << AMF_GET_BUILD_VERSION(version);
+                BOOST_LOG(warning) << "If your AMD GPU supports HEVC Main10 encoding, update your graphics drivers!"sv;
+                return false;
+              }
+            } else {
+              BOOST_LOG(warning) << "AMFQueryVersion() failed: "sv << result;
+            }
+          } else {
+            BOOST_LOG(warning) << "AMF DLL missing export: "sv << AMF_QUERY_VERSION_FUNCTION_NAME;
+          }
+        } else {
+          BOOST_LOG(warning) << "Detected AMD GPU but AMF failed to load"sv;
+        }
+      } else if (adapter_desc.VendorId == 0x8086) {  // Intel
+        // If it's not a QSV encoder, it's not compatible with an Intel GPU
+        if (!boost::algorithm::ends_with(name, "_qsv")) {
+          return false;
+        }
+        if (config.chromaSamplingType == 1) {
+          if (config.videoFormat == 0 || config.videoFormat == 2) {
+            // QSV doesn't support 4:4:4 in H.264 or AV1
+            return false;
+          }
+          // TODO: Blacklist HEVC 4:4:4 based on adapter model
+        }
+      } else if (adapter_desc.VendorId == 0x10de) {  // Nvidia
+        // If it's not an NVENC encoder, it's not compatible with an Nvidia GPU
+        if (!boost::algorithm::ends_with(name, "_nvenc")) {
+          return false;
+        }
+      } else if (adapter_desc.VendorId == 0x4D4F4351 ||  // Qualcomm (QCOM as MOQC reversed)
+                 adapter_desc.VendorId == 0x5143) {  // Qualcomm alternate ID
+        // If it's not a MediaFoundation encoder, it's not compatible with a Qualcomm GPU
+        if (!boost::algorithm::ends_with(name, "_mf")) {
+          return false;
+        }
+      } else {
+        BOOST_LOG(warning) << "Unknown GPU vendor ID: " << util::hex(adapter_desc.VendorId).to_string_view();
+      }
+
+      return true;
+    }
+  }  // namespace
 
   /**
    * @brief Create a buffer object or message.
@@ -495,13 +641,6 @@ namespace platf::dxgi {
           return -1;
         }
 
-        // Acquire encoder mutex to synchronize with capture code
-        auto status = img_ctx.encoder_mutex->AcquireSync(0, INFINITE);
-        if (status != S_OK) {
-          BOOST_LOG(error) << "Failed to acquire encoder mutex [0x"sv << util::hex(status).to_string_view() << ']';
-          return -1;
-        }
-
         auto draw = [&](auto &input, auto &y_or_yuv_viewports, auto &uv_viewport) {
           device_ctx->PSSetShaderResources(0, 1, &input);
 
@@ -525,23 +664,122 @@ namespace platf::dxgi {
           }
         };
 
-        // Clear render target view(s) once so that the aspect ratio mismatch "bars" appear black
-        if (!rtvs_cleared) {
-          auto black = create_black_texture_for_rtv_clear();
-          if (black) {
-            draw(black, out_Y_or_YUV_viewports_for_clear, out_UV_viewport_for_clear);
+        if (cross_adapter) {
+          D3D11_TEXTURE2D_DESC src_desc {};
+          img_ctx.encoder_texture->GetDesc(&src_desc);
+
+          size_t bpp = bytes_per_pixel_for_format(src_desc.Format);
+          if (bpp == 0 && img.pixel_pitch > 0) {
+            bpp = static_cast<size_t>(img.pixel_pitch);
           }
-          rtvs_cleared = true;
+          if (bpp == 0 || src_desc.Width == 0 || src_desc.Height == 0) {
+            BOOST_LOG(error) << "Unsupported cross-adapter capture surface format="sv << src_desc.Format
+                             << " size="sv << src_desc.Width << 'x' << src_desc.Height;
+            return -1;
+          }
+
+          if (ensure_cross_adapter_textures(src_desc.Width, src_desc.Height, src_desc.Format) != 0) {
+            return -1;
+          }
+
+          // Acquire keyed mutex on the capture adapter, copy into our staging surface, and release
+          // immediately so the capture thread is not blocked during CPU readback/upload.
+          auto status = img_ctx.encoder_mutex->AcquireSync(0, INFINITE);
+          if (status != S_OK) {
+            BOOST_LOG(error) << "Failed to acquire encoder mutex [0x"sv << util::hex(status).to_string_view() << ']';
+            return -1;
+          }
+          capture_staging_ctx->CopyResource(staging_texture.get(), img_ctx.encoder_texture.get());
+          img_ctx.encoder_mutex->ReleaseSync(0);
+
+          D3D11_MAPPED_SUBRESOURCE src_map {};
+          status = capture_staging_ctx->Map(staging_texture.get(), 0, D3D11_MAP_READ, 0, &src_map);
+          if (FAILED(status)) {
+            BOOST_LOG(error) << "Failed to map cross-adapter staging texture [0x"sv << util::hex(status).to_string_view() << ']';
+            return -1;
+          }
+          auto unmap_src = util::fail_guard([&]() {
+            capture_staging_ctx->Unmap(staging_texture.get(), 0);
+          });
+
+          D3D11_MAPPED_SUBRESOURCE dst_map {};
+          status = device_ctx->Map(upload_texture.get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &dst_map);
+          if (FAILED(status)) {
+            BOOST_LOG(error) << "Failed to map cross-adapter upload texture [0x"sv << util::hex(status).to_string_view() << ']';
+            return -1;
+          }
+          auto unmap_dst = util::fail_guard([&]() {
+            device_ctx->Unmap(upload_texture.get(), 0);
+          });
+
+          const size_t row_bytes = static_cast<size_t>(src_desc.Width) * bpp;
+          if (src_map.RowPitch < row_bytes || dst_map.RowPitch < row_bytes) {
+            BOOST_LOG(error) << "Invalid cross-adapter row pitch src="sv << src_map.RowPitch
+                             << " dst="sv << dst_map.RowPitch << " row_bytes="sv << row_bytes;
+            return -1;
+          }
+
+          const auto *src_bytes = static_cast<const uint8_t *>(src_map.pData);
+          auto *dst_bytes = static_cast<uint8_t *>(dst_map.pData);
+          if (src_map.RowPitch == dst_map.RowPitch) {
+            const size_t copy_bytes =
+              static_cast<size_t>(src_map.RowPitch) * static_cast<size_t>(src_desc.Height - 1) + row_bytes;
+            std::memcpy(dst_bytes, src_bytes, copy_bytes);
+          } else {
+            for (UINT y = 0; y < src_desc.Height; ++y) {
+              std::memcpy(
+                dst_bytes + static_cast<size_t>(y) * static_cast<size_t>(dst_map.RowPitch),
+                src_bytes + static_cast<size_t>(y) * static_cast<size_t>(src_map.RowPitch),
+                row_bytes
+              );
+            }
+          }
+
+          device_ctx->Unmap(upload_texture.get(), 0);
+          unmap_dst.disable();
+          capture_staging_ctx->Unmap(staging_texture.get(), 0);
+          unmap_src.disable();
+
+          // Clear render target view(s) once so that the aspect ratio mismatch "bars" appear black
+          if (!rtvs_cleared) {
+            auto black = create_black_texture_for_rtv_clear();
+            if (black) {
+              draw(black, out_Y_or_YUV_viewports_for_clear, out_UV_viewport_for_clear);
+            }
+            rtvs_cleared = true;
+          }
+
+          // Draw uploaded frame on the encode adapter
+          draw(upload_input_res, out_Y_or_YUV_viewports, out_UV_viewport);
+
+          ID3D11ShaderResourceView *emptyShaderResourceView = nullptr;
+          device_ctx->PSSetShaderResources(0, 1, &emptyShaderResourceView);
+        } else {
+          // Acquire encoder mutex to synchronize with capture code
+          auto status = img_ctx.encoder_mutex->AcquireSync(0, INFINITE);
+          if (status != S_OK) {
+            BOOST_LOG(error) << "Failed to acquire encoder mutex [0x"sv << util::hex(status).to_string_view() << ']';
+            return -1;
+          }
+
+          // Clear render target view(s) once so that the aspect ratio mismatch "bars" appear black
+          if (!rtvs_cleared) {
+            auto black = create_black_texture_for_rtv_clear();
+            if (black) {
+              draw(black, out_Y_or_YUV_viewports_for_clear, out_UV_viewport_for_clear);
+            }
+            rtvs_cleared = true;
+          }
+
+          // Draw captured frame
+          draw(img_ctx.encoder_input_res, out_Y_or_YUV_viewports, out_UV_viewport);
+
+          // Release encoder mutex to allow capture code to reuse this image
+          img_ctx.encoder_mutex->ReleaseSync(0);
+
+          ID3D11ShaderResourceView *emptyShaderResourceView = nullptr;
+          device_ctx->PSSetShaderResources(0, 1, &emptyShaderResourceView);
         }
-
-        // Draw captured frame
-        draw(img_ctx.encoder_input_res, out_Y_or_YUV_viewports, out_UV_viewport);
-
-        // Release encoder mutex to allow capture code to reuse this image
-        img_ctx.encoder_mutex->ReleaseSync(0);
-
-        ID3D11ShaderResourceView *emptyShaderResourceView = nullptr;
-        device_ctx->PSSetShaderResources(0, 1, &emptyShaderResourceView);
       }
 
       return 0;
@@ -909,6 +1147,39 @@ namespace platf::dxgi {
       }
       display = nullptr;
 
+      DXGI_ADAPTER_DESC1 encode_desc {};
+      if (adapter_p && SUCCEEDED(adapter_p->GetDesc1(&encode_desc))) {
+        const uint64_t capture_luid = this->display->adapter_luid();
+        const uint64_t encode_luid = luid_to_u64(encode_desc.AdapterLuid);
+        if (capture_luid != 0 && encode_luid != 0 && capture_luid != encode_luid) {
+          if (!this->display->adapter) {
+            BOOST_LOG(error) << "Capture display missing DXGI adapter for cross-adapter staging"sv;
+            return -1;
+          }
+          cross_adapter = true;
+          status = D3D11CreateDevice(
+            this->display->adapter.get(),
+            D3D_DRIVER_TYPE_UNKNOWN,
+            nullptr,
+            D3D11_CREATE_DEVICE_FLAGS,
+            featureLevels,
+            sizeof(featureLevels) / sizeof(D3D_FEATURE_LEVEL),
+            D3D11_SDK_VERSION,
+            &capture_staging_device,
+            nullptr,
+            &capture_staging_ctx
+          );
+          if (FAILED(status)) {
+            BOOST_LOG(error) << "Failed to create cross-adapter staging D3D11 device [0x"sv << util::hex(status).to_string_view() << ']';
+            return -1;
+          }
+          BOOST_LOG(info) << "Enabled cross-adapter D3D11 frame bridge: capture LUID 0x"sv
+                          << util::hex(capture_luid).to_string_view()
+                          << " -> encode adapter ["sv << utf_utils::to_utf8(encode_desc.Description)
+                          << "] (LUID 0x"sv << util::hex(encode_luid).to_string_view() << ')';
+        }
+      }
+
       blend_disable = make_blend(device.get(), false, false);
       if (!blend_disable) {
         return -1;
@@ -980,7 +1251,8 @@ namespace platf::dxgi {
       img_ctx.reset();
 
       device1_t device1;
-      auto status = device->QueryInterface(__uuidof(ID3D11Device1), (void **) &device1);
+      auto *open_device = cross_adapter ? capture_staging_device.get() : device.get();
+      auto status = open_device->QueryInterface(__uuidof(ID3D11Device1), (void **) &device1);
       if (FAILED(status)) {
         BOOST_LOG(error) << "Failed to query ID3D11Device1 [0x"sv << util::hex(status).to_string_view() << ']';
         return -1;
@@ -1000,17 +1272,81 @@ namespace platf::dxgi {
         return -1;
       }
 
-      // Create the SRV for the encoder texture
-      status = device->CreateShaderResourceView(img_ctx.encoder_texture.get(), nullptr, &img_ctx.encoder_input_res);
-      if (FAILED(status)) {
-        BOOST_LOG(error) << "Failed to create shader resource view for encoding [0x"sv << util::hex(status).to_string_view() << ']';
-        return -1;
+      if (!cross_adapter) {
+        // Create the SRV for the encoder texture
+        status = device->CreateShaderResourceView(img_ctx.encoder_texture.get(), nullptr, &img_ctx.encoder_input_res);
+        if (FAILED(status)) {
+          BOOST_LOG(error) << "Failed to create shader resource view for encoding [0x"sv << util::hex(status).to_string_view() << ']';
+          return -1;
+        }
       }
 
       img_ctx.capture_texture_p = img.capture_texture.get();
 
       img_ctx.img_weak = img.weak_from_this();
 
+      return 0;
+    }
+
+    int ensure_cross_adapter_textures(UINT width, UINT height, DXGI_FORMAT fmt) {
+      if (staging_texture && upload_texture && upload_input_res &&
+          staging_width == width && staging_height == height && staging_format == fmt) {
+        return 0;
+      }
+
+      staging_texture.reset();
+      upload_input_res.reset();
+      upload_texture.reset();
+      staging_width = 0;
+      staging_height = 0;
+      staging_format = DXGI_FORMAT_UNKNOWN;
+
+      D3D11_TEXTURE2D_DESC staging_desc {};
+      staging_desc.Width = width;
+      staging_desc.Height = height;
+      staging_desc.MipLevels = 1;
+      staging_desc.ArraySize = 1;
+      staging_desc.Format = fmt;
+      staging_desc.SampleDesc.Count = 1;
+      staging_desc.Usage = D3D11_USAGE_STAGING;
+      staging_desc.BindFlags = 0;
+      staging_desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+
+      auto status = capture_staging_device->CreateTexture2D(&staging_desc, nullptr, &staging_texture);
+      if (FAILED(status)) {
+        BOOST_LOG(error) << "Failed to create cross-adapter staging texture [0x"sv << util::hex(status).to_string_view() << ']';
+        return -1;
+      }
+
+      D3D11_TEXTURE2D_DESC upload_desc {};
+      upload_desc.Width = width;
+      upload_desc.Height = height;
+      upload_desc.MipLevels = 1;
+      upload_desc.ArraySize = 1;
+      upload_desc.Format = fmt;
+      upload_desc.SampleDesc.Count = 1;
+      upload_desc.Usage = D3D11_USAGE_DYNAMIC;
+      upload_desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+      upload_desc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+
+      status = device->CreateTexture2D(&upload_desc, nullptr, &upload_texture);
+      if (FAILED(status)) {
+        BOOST_LOG(error) << "Failed to create cross-adapter upload texture [0x"sv << util::hex(status).to_string_view() << ']';
+        staging_texture.reset();
+        return -1;
+      }
+
+      status = device->CreateShaderResourceView(upload_texture.get(), nullptr, &upload_input_res);
+      if (FAILED(status)) {
+        BOOST_LOG(error) << "Failed to create cross-adapter upload SRV [0x"sv << util::hex(status).to_string_view() << ']';
+        upload_texture.reset();
+        staging_texture.reset();
+        return -1;
+      }
+
+      staging_width = width;
+      staging_height = height;
+      staging_format = fmt;
       return 0;
     }
 
@@ -1090,6 +1426,16 @@ namespace platf::dxgi {
 
     device_t device;  ///< D3D11 device used for encoder-side texture conversion.
     device_ctx_t device_ctx;  ///< D3D11 device context used to issue conversion commands.
+
+    bool cross_adapter = false;  ///< True when encoding on a different DXGI adapter than capture.
+    device_t capture_staging_device;  ///< Encoder-thread D3D11 device on the capture adapter for cross-adapter staging.
+    device_ctx_t capture_staging_ctx;  ///< Immediate context for `capture_staging_device`.
+    texture2d_t staging_texture;  ///< CPU-readable staging texture on the capture adapter.
+    texture2d_t upload_texture;  ///< Dynamic upload texture on the encode adapter.
+    shader_res_t upload_input_res;  ///< SRV for `upload_texture` on the encode adapter.
+    UINT staging_width = 0;  ///< Width of `staging_texture` / `upload_texture`.
+    UINT staging_height = 0;  ///< Height of `staging_texture` / `upload_texture`.
+    DXGI_FORMAT staging_format = DXGI_FORMAT_UNKNOWN;  ///< Format of `staging_texture` / `upload_texture`.
 
     texture2d_t output_texture;  ///< Output texture.
   };
@@ -2039,100 +2385,111 @@ namespace platf::dxgi {
    * @return `true` if supported, `false` otherwise.
    */
   bool display_vram_t::is_codec_supported(std::string_view name, const ::video::config_t &config) {
-    DXGI_ADAPTER_DESC adapter_desc;
-    adapter->GetDesc(&adapter_desc);
+    DXGI_ADAPTER_DESC1 adapter_desc {};
+    adapter->GetDesc1(&adapter_desc);
+    return is_codec_supported_for_adapter_desc(adapter_desc, name, config);
+  }
 
-    if (adapter_desc.VendorId == 0x1002) {  // AMD
-      // If it's not an AMF encoder, it's not compatible with an AMD GPU
-      if (!boost::algorithm::ends_with(name, "_amf")) {
-        return false;
-      }
+  std::vector<adapter_info_t> display_vram_t::enumerate_encode_adapters() const {
+    std::vector<adapter_info_t> result;
 
-      // Perform AMF version checks if we're using an AMD GPU. This check is placed in display_vram_t
-      // to avoid hitting the display_ram_t path which uses software encoding and doesn't touch AMF.
-      HMODULE amfrt = LoadLibraryW(AMF_DLL_NAME);
-      if (amfrt) {
-        auto unload_amfrt = util::fail_guard([amfrt]() {
-          FreeLibrary(amfrt);
-        });
-
-        auto fnAMFQueryVersion = (AMFQueryVersion_Fn) GetProcAddress(amfrt, AMF_QUERY_VERSION_FUNCTION_NAME);
-        if (fnAMFQueryVersion) {
-          amf_uint64 version;
-          auto result = fnAMFQueryVersion(&version);
-          if (result == AMF_OK) {
-            if (config.videoFormat == 2 && version < AMF_MAKE_FULL_VERSION(1, 4, 30, 0)) {
-              // AMF 1.4.30 adds ultra low latency mode for AV1. Don't use AV1 on earlier versions.
-              // This corresponds to driver version 23.5.2 (23.10.01.45) or newer.
-              BOOST_LOG(warning) << "AV1 encoding is disabled on AMF version "sv
-                                 << AMF_GET_MAJOR_VERSION(version) << '.'
-                                 << AMF_GET_MINOR_VERSION(version) << '.'
-                                 << AMF_GET_SUBMINOR_VERSION(version) << '.'
-                                 << AMF_GET_BUILD_VERSION(version);
-              BOOST_LOG(warning) << "If your AMD GPU supports AV1 encoding, update your graphics drivers!"sv;
-              return false;
-            } else if (config.dynamicRange && version < AMF_MAKE_FULL_VERSION(1, 4, 23, 0)) {
-              // Older versions of the AMD AMF runtime can crash when fed P010 surfaces.
-              // Fail if AMF version is below 1.4.23 where HEVC Main10 encoding was introduced.
-              // AMF 1.4.23 corresponds to driver version 21.12.1 (21.40.11.03) or newer.
-              BOOST_LOG(warning) << "HDR encoding is disabled on AMF version "sv
-                                 << AMF_GET_MAJOR_VERSION(version) << '.'
-                                 << AMF_GET_MINOR_VERSION(version) << '.'
-                                 << AMF_GET_SUBMINOR_VERSION(version) << '.'
-                                 << AMF_GET_BUILD_VERSION(version);
-              BOOST_LOG(warning) << "If your AMD GPU supports HEVC Main10 encoding, update your graphics drivers!"sv;
-              return false;
-            }
-          } else {
-            BOOST_LOG(warning) << "AMFQueryVersion() failed: "sv << result;
-          }
-        } else {
-          BOOST_LOG(warning) << "AMF DLL missing export: "sv << AMF_QUERY_VERSION_FUNCTION_NAME;
-        }
-      } else {
-        BOOST_LOG(warning) << "Detected AMD GPU but AMF failed to load"sv;
-      }
-    } else if (adapter_desc.VendorId == 0x8086) {  // Intel
-      // If it's not a QSV encoder, it's not compatible with an Intel GPU
-      if (!boost::algorithm::ends_with(name, "_qsv")) {
-        return false;
-      }
-      if (config.chromaSamplingType == 1) {
-        if (config.videoFormat == 0 || config.videoFormat == 2) {
-          // QSV doesn't support 4:4:4 in H.264 or AV1
-          return false;
-        }
-        // TODO: Blacklist HEVC 4:4:4 based on adapter model
-      }
-    } else if (adapter_desc.VendorId == 0x10de) {  // Nvidia
-      // If it's not an NVENC encoder, it's not compatible with an Nvidia GPU
-      if (!boost::algorithm::ends_with(name, "_nvenc")) {
-        return false;
-      }
-    } else if (adapter_desc.VendorId == 0x4D4F4351 ||  // Qualcomm (QCOM as MOQC reversed)
-               adapter_desc.VendorId == 0x5143) {  // Qualcomm alternate ID
-      // If it's not a MediaFoundation encoder, it's not compatible with a Qualcomm GPU
-      if (!boost::algorithm::ends_with(name, "_mf")) {
-        return false;
-      }
-    } else {
-      BOOST_LOG(warning) << "Unknown GPU vendor ID: " << util::hex(adapter_desc.VendorId).to_string_view();
+    factory1_t local_factory;
+    const auto status = CreateDXGIFactory1(IID_IDXGIFactory1, (void **) &local_factory);
+    if (FAILED(status)) {
+      BOOST_LOG(error) << "Failed to create DXGIFactory1 for encode adapter enumeration [0x"sv << util::hex(status).to_string_view() << ']';
+      return result;
     }
 
-    return true;
+    adapter_t::pointer adapter_p = nullptr;
+    for (UINT i = 0; SUCCEEDED(local_factory->EnumAdapters1(i, &adapter_p)); ++i) {
+      adapter_t candidate {adapter_p};
+      DXGI_ADAPTER_DESC1 desc {};
+      if (FAILED(candidate->GetDesc1(&desc))) {
+        continue;
+      }
+      if (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) {
+        continue;
+      }
+      const uint64_t luid = luid_to_u64(desc.AdapterLuid);
+      if (luid == 0) {
+        continue;
+      }
+      result.push_back(adapter_info_t {
+        luid,
+        desc.VendorId,
+        utf_utils::to_utf8(desc.Description),
+      });
+    }
+
+    return result;
+  }
+
+  bool display_vram_t::is_codec_supported_on_adapter(
+    uint64_t encode_adapter_luid,
+    std::string_view name,
+    const ::video::config_t &config
+  ) {
+    if (encode_adapter_luid == 0 || encode_adapter_luid == adapter_luid()) {
+      return is_codec_supported(name, config);
+    }
+
+    auto target_adapter = find_adapter_by_luid(encode_adapter_luid);
+    if (!target_adapter) {
+      return false;
+    }
+
+    DXGI_ADAPTER_DESC1 desc {};
+    if (FAILED(target_adapter->GetDesc1(&desc))) {
+      return false;
+    }
+    return is_codec_supported_for_adapter_desc(desc, name, config);
   }
 
   std::unique_ptr<avcodec_encode_device_t> display_vram_t::make_avcodec_encode_device(pix_fmt_e pix_fmt) {
+    return make_avcodec_encode_device_on_adapter(pix_fmt, 0);
+  }
+
+  std::unique_ptr<avcodec_encode_device_t> display_vram_t::make_avcodec_encode_device_on_adapter(
+    pix_fmt_e pix_fmt,
+    uint64_t encode_adapter_luid
+  ) {
+    adapter_t cross_adapter_holder;
+    adapter_t::pointer target_adapter = adapter.get();
+    if (encode_adapter_luid != 0 && encode_adapter_luid != adapter_luid()) {
+      cross_adapter_holder = find_adapter_by_luid(encode_adapter_luid);
+      if (!cross_adapter_holder) {
+        return nullptr;
+      }
+      target_adapter = cross_adapter_holder.get();
+    }
+
     auto device = std::make_unique<d3d_avcodec_encode_device_t>();
-    if (device->init(shared_from_this(), adapter.get(), pix_fmt) != 0) {
+    if (device->init(shared_from_this(), target_adapter, pix_fmt) != 0) {
       return nullptr;
     }
     return device;
   }
 
   std::unique_ptr<nvenc_encode_device_t> display_vram_t::make_nvenc_encode_device(pix_fmt_e pix_fmt) {
+    return make_nvenc_encode_device_on_adapter(pix_fmt, 0);
+  }
+
+  std::unique_ptr<nvenc_encode_device_t> display_vram_t::make_nvenc_encode_device_on_adapter(
+    pix_fmt_e pix_fmt,
+    uint64_t encode_adapter_luid
+  ) {
+    adapter_t cross_adapter_holder;
+    adapter_t::pointer target_adapter = adapter.get();
+    if (encode_adapter_luid != 0 && encode_adapter_luid != adapter_luid()) {
+      cross_adapter_holder = find_adapter_by_luid(encode_adapter_luid);
+      if (!cross_adapter_holder) {
+        return nullptr;
+      }
+      target_adapter = cross_adapter_holder.get();
+    }
+
     auto device = std::make_unique<d3d_nvenc_encode_device_t>();
-    if (!device->init_device(shared_from_this(), adapter.get(), pix_fmt)) {
+    if (!device->init_device(shared_from_this(), target_adapter, pix_fmt)) {
       return nullptr;
     }
     return device;

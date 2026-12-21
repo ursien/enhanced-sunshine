@@ -8,6 +8,7 @@
 #include <chrono>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -129,6 +130,38 @@ namespace video {
     int &current_display_index,
     bool &following_configured,
     bool &waiting_for_configured
+  );
+
+  /**
+   * @brief Candidate encoder/adapter pairing considered during live capture reinitialization.
+   */
+  struct encoder_candidate_t {
+    std::string_view encoder_name;  ///< Encoder backend name (e.g. `"nvenc"`, `"amdvce"`, `"quicksync"`).
+    uint64_t encode_adapter_luid = 0;  ///< Target encode adapter LUID (`0` = capture display's own adapter).
+    bool cross_adapter = false;  ///< True when encoding on a different adapter than the captured display.
+
+    bool operator==(const encoder_candidate_t &) const = default;
+  };
+
+  /**
+   * @brief Build the ordered list of `(encoder, adapter)` candidates for live display reinitialization.
+   *
+   * Ordering:
+   * 1. Tier 1 (zero-copy native on `capture_adapter_luid`): `preferred_encoder` first (if eligible),
+   *    then remaining eligible encoders in registry order.
+   * 2. Tier 2 (cross-adapter bridge on other hardware adapters in `available_adapters`):
+   *    `(preferred_encoder, preferred_encode_adapter_luid)` first (if distinct from `capture_adapter_luid`
+   *    and present in `available_adapters`), then remaining `(encoder, adapter_luid)` pairs.
+   *
+   * When `pinned_encoder` is non-empty, only candidates matching `pinned_encoder` are emitted.
+   */
+  std::vector<encoder_candidate_t> plan_encoder_candidates(
+    const std::vector<std::string_view> &eligible_encoders,
+    std::string_view preferred_encoder,
+    uint64_t preferred_encode_adapter_luid,
+    uint64_t capture_adapter_luid,
+    const std::vector<uint64_t> &available_adapters,
+    std::string_view pinned_encoder
   );
 
   /**
@@ -622,6 +655,7 @@ namespace video {
     };
 
     std::vector<replace_t> *replacements = nullptr;  ///< Optional encoded-byte substitutions applied before packetization.
+    std::shared_ptr<const void> replacements_owner;  ///< Keeps replacement backing buffers alive after encoder session teardown.
     void *channel_data = nullptr;  ///< Platform or protocol state carried with this packet.
     bool after_ref_frame_invalidation = false;  ///< Whether the frame follows reference-frame invalidation.
     std::optional<std::chrono::steady_clock::time_point> frame_timestamp;  ///< Capture timestamp associated with the frame.

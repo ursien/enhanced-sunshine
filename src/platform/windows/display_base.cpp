@@ -603,6 +603,9 @@ namespace platf::dxgi {
 
     DXGI_ADAPTER_DESC adapter_desc;
     adapter->GetDesc(&adapter_desc);
+    adapter_luid_value =
+      (static_cast<uint64_t>(static_cast<uint32_t>(adapter_desc.AdapterLuid.HighPart)) << 32) |
+      static_cast<uint64_t>(adapter_desc.AdapterLuid.LowPart);
 
     auto description = utf_utils::to_utf8(adapter_desc.Description);
     BOOST_LOG(info)

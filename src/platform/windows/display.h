@@ -310,8 +310,16 @@ namespace platf::dxgi {
 
     capture_e capture(const push_captured_image_cb_t &push_captured_image_cb, const pull_free_image_cb_t &pull_free_image_cb, bool *cursor) override;
 
+    /**
+     * @brief Return the DXGI adapter LUID backing this capture display.
+     */
+    uint64_t adapter_luid() const override {
+      return adapter_luid_value;
+    }
+
     factory1_t factory;  ///< DXGI factory used to enumerate adapters and outputs.
     adapter_t adapter;  ///< DXGI adapter containing the selected output.
+    uint64_t adapter_luid_value = 0;  ///< Packed DXGI adapter LUID `(HighPart << 32) | LowPart`.
     output_t output;  ///< DXGI output duplicated for capture.
     device_t device;  ///< D3D11 device used for desktop duplication capture.
     device_ctx_t device_ctx;  ///< D3D11 device context used for copy and render operations.
@@ -559,6 +567,8 @@ namespace platf::dxgi {
     std::vector<DXGI_FORMAT> get_supported_capture_formats() override;
 
     bool is_codec_supported(std::string_view name, const ::video::config_t &config) override;
+    std::vector<adapter_info_t> enumerate_encode_adapters() const override;
+    bool is_codec_supported_on_adapter(uint64_t encode_adapter_luid, std::string_view name, const ::video::config_t &config) override;
 
     /**
      * @brief Create AVCodec encode device.
@@ -567,6 +577,7 @@ namespace platf::dxgi {
      * @return Constructed AVCodec encode device object.
      */
     std::unique_ptr<avcodec_encode_device_t> make_avcodec_encode_device(pix_fmt_e pix_fmt) override;
+    std::unique_ptr<avcodec_encode_device_t> make_avcodec_encode_device_on_adapter(pix_fmt_e pix_fmt, uint64_t encode_adapter_luid) override;
 
     /**
      * @brief Create NVENC encode device.
@@ -575,6 +586,7 @@ namespace platf::dxgi {
      * @return Constructed NVENC encode device object.
      */
     std::unique_ptr<nvenc_encode_device_t> make_nvenc_encode_device(pix_fmt_e pix_fmt) override;
+    std::unique_ptr<nvenc_encode_device_t> make_nvenc_encode_device_on_adapter(pix_fmt_e pix_fmt, uint64_t encode_adapter_luid) override;
 
     std::atomic<uint32_t> next_image_id;  ///< Next image ID.
   };

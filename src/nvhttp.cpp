@@ -1649,6 +1649,7 @@ namespace nvhttp {
         {"status", true},
         {"generation", applied.generation},
         {"streaming", streaming},
+        {"cross_adapter", true},
         {"output_name", applied.output_name},
         {"adapter_name", applied.adapter_name},
       }
@@ -1790,6 +1791,7 @@ namespace nvhttp {
     };
     https_server.resource["^/cancel$"]["GET"] = cancel;
     https_server.resource["^/api/hydra/retarget$"]["POST"] = hydra_retarget;
+    https_server.resource["^/api/hydra/retarget/cross-adapter$"]["POST"] = hydra_retarget;
 
     https_server.config.reuse_address = true;
     https_server.config.address = net::get_bind_address(address_family);

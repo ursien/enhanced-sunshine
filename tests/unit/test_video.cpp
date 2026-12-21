@@ -795,6 +795,137 @@ TEST(VideoLiveRetargetTest, RetargetToZeroWaitsOnTransientEmptyEnumeration) {
   EXPECT_FALSE(following);
 }
 
+TEST(VideoLiveRetargetTest, CrossAdapterCandidatePlanPrefersSameAdapterFastPath) {
+  constexpr uint64_t kNvidiaLuid = 0x19C27;
+  constexpr uint64_t kAmdLuid = 0x1B3A7;
+  const std::vector<std::string_view> eligible {"nvenc", "quicksync", "amdvce", "mediafoundation"};
+  const std::vector<uint64_t> adapters {kNvidiaLuid, kAmdLuid};
+
+  const auto plan = video::plan_encoder_candidates(
+    eligible,
+    "nvenc",
+    kNvidiaLuid,
+    kNvidiaLuid,
+    adapters,
+    ""
+  );
+  ASSERT_GE(plan.size(), 4u);
+  EXPECT_EQ(plan[0], (video::encoder_candidate_t {"nvenc", kNvidiaLuid, false}));
+  EXPECT_EQ(plan[1], (video::encoder_candidate_t {"quicksync", kNvidiaLuid, false}));
+  EXPECT_EQ(plan[2], (video::encoder_candidate_t {"amdvce", kNvidiaLuid, false}));
+  EXPECT_EQ(plan[3], (video::encoder_candidate_t {"mediafoundation", kNvidiaLuid, false}));
+}
+
+TEST(VideoLiveRetargetTest, CrossAdapterCandidatePlanSwitchesNativelyThenBridgesToPreviousAdapter) {
+  constexpr uint64_t kNvidiaLuid = 0x19C27;
+  constexpr uint64_t kAmdLuid = 0x1B3A7;
+  constexpr uint64_t kIntelLuid = 0x1D001;
+  const std::vector<std::string_view> eligible {"nvenc", "quicksync", "amdvce"};
+  const std::vector<uint64_t> adapters {kIntelLuid, kNvidiaLuid, kAmdLuid};
+
+  // Switching capture from NVIDIA (where NVENC was active) onto AMD iGPU:
+  // Tier 1 tries all eligible encoders natively on AMD first (for zero-copy H.264/HEVC AMF),
+  // then Tier 2 tries the previously active (nvenc, kNvidiaLuid) FIRST (for AV1/YUV444 fallback),
+  // before trying other adapters.
+  const auto plan = video::plan_encoder_candidates(
+    eligible,
+    "nvenc",
+    kNvidiaLuid,
+    kAmdLuid,
+    adapters,
+    ""
+  );
+  ASSERT_EQ(plan.size(), 9u);
+  EXPECT_EQ(plan[0], (video::encoder_candidate_t {"nvenc", kAmdLuid, false}));
+  EXPECT_EQ(plan[1], (video::encoder_candidate_t {"quicksync", kAmdLuid, false}));
+  EXPECT_EQ(plan[2], (video::encoder_candidate_t {"amdvce", kAmdLuid, false}));
+  // First cross-adapter candidate must be the previously working (nvenc, kNvidiaLuid) pair.
+  EXPECT_EQ(plan[3], (video::encoder_candidate_t {"nvenc", kNvidiaLuid, true}));
+  EXPECT_EQ(plan[4], (video::encoder_candidate_t {"nvenc", kIntelLuid, true}));
+  EXPECT_EQ(plan[5], (video::encoder_candidate_t {"quicksync", kIntelLuid, true}));
+  EXPECT_EQ(plan[6], (video::encoder_candidate_t {"amdvce", kIntelLuid, true}));
+  EXPECT_EQ(plan[7], (video::encoder_candidate_t {"quicksync", kNvidiaLuid, true}));
+  EXPECT_EQ(plan[8], (video::encoder_candidate_t {"amdvce", kNvidiaLuid, true}));
+
+  // Returning from AMD (bridged to NVENC on NVIDIA) back onto NVIDIA restores zero-copy NVENC first.
+  const auto return_plan = video::plan_encoder_candidates(
+    eligible,
+    "nvenc",
+    kNvidiaLuid,
+    kNvidiaLuid,
+    adapters,
+    ""
+  );
+  ASSERT_FALSE(return_plan.empty());
+  EXPECT_EQ(return_plan[0], (video::encoder_candidate_t {"nvenc", kNvidiaLuid, false}));
+}
+
+TEST(VideoLiveRetargetTest, CrossAdapterCandidatePlanHonorsPinnedEncoderWithBridgeFallback) {
+  constexpr uint64_t kNvidiaLuid = 0x19C27;
+  constexpr uint64_t kAmdLuid = 0x1B3A7;
+  const std::vector<std::string_view> eligible {"nvenc", "amdvce"};
+  const std::vector<uint64_t> adapters {kNvidiaLuid, kAmdLuid};
+
+  const auto plan = video::plan_encoder_candidates(
+    eligible,
+    "nvenc",
+    kNvidiaLuid,
+    kAmdLuid,
+    adapters,
+    "nvenc"
+  );
+  ASSERT_EQ(plan.size(), 2u);
+  EXPECT_EQ(plan[0], (video::encoder_candidate_t {"nvenc", kAmdLuid, false}));
+  EXPECT_EQ(plan[1], (video::encoder_candidate_t {"nvenc", kNvidiaLuid, true}));
+}
+
+TEST(VideoLiveRetargetTest, CrossAdapterCandidatePlanOmitsBridgeWhenSingleAdapter) {
+  constexpr uint64_t kNvidiaLuid = 0x19C27;
+  const std::vector<std::string_view> eligible {"nvenc", "amdvce"};
+  const std::vector<uint64_t> adapters {kNvidiaLuid};
+
+  const auto plan = video::plan_encoder_candidates(
+    eligible,
+    "nvenc",
+    kNvidiaLuid,
+    kNvidiaLuid,
+    adapters,
+    ""
+  );
+  ASSERT_EQ(plan.size(), 2u);
+  EXPECT_FALSE(plan[0].cross_adapter);
+  EXPECT_FALSE(plan[1].cross_adapter);
+}
+
+TEST(VideoLiveRetargetTest, PacketRawRetainsReplacementsOwnerAcrossSessionTeardown) {
+  struct owned_state_t {
+    std::string old_bytes;
+    std::string new_bytes;
+    std::vector<video::packet_raw_t::replace_t> replacements;
+  };
+
+  auto packet = std::make_unique<video::packet_raw_generic>(std::vector<uint8_t> {0x00, 0x00, 0x01, 0x67}, 42, true);
+  std::weak_ptr<owned_state_t> weak_state;
+  {
+    auto state = std::make_shared<owned_state_t>();
+    state->old_bytes = "old-sps";
+    state->new_bytes = "new-sps-with-vui";
+    state->replacements.emplace_back(state->old_bytes, state->new_bytes);
+    weak_state = state;
+    packet->replacements = &state->replacements;
+    packet->replacements_owner = state;
+  }
+
+  EXPECT_FALSE(weak_state.expired());
+  ASSERT_NE(packet->replacements, nullptr);
+  ASSERT_EQ(packet->replacements->size(), 1u);
+  EXPECT_EQ((*packet->replacements)[0].old, "old-sps");
+  EXPECT_EQ((*packet->replacements)[0]._new, "new-sps-with-vui");
+
+  packet.reset();
+  EXPECT_TRUE(weak_state.expired());
+}
+
 #ifdef _WIN32
 TEST(VideoRefreshDisplaysTest, DxgiDuplicationTestAcceptsAccessDeniedOnlyDuringEnumeration) {
   // Capturable outputs are accepted in both enumeration and capture open.

@@ -675,6 +675,15 @@ namespace platf {
   };
 
   /**
+   * @brief Hardware graphics adapter identity enumerated for cross-adapter encoding.
+   */
+  struct adapter_info_t {
+    uint64_t luid = 0;  ///< Platform adapter LUID (Windows: `(HighPart << 32) | LowPart`), 0 if unavailable.
+    uint32_t vendor_id = 0;  ///< PCI vendor ID (e.g. `0x10de` NVIDIA, `0x1002` AMD, `0x8086` Intel).
+    std::string description;  ///< Human-readable adapter description for diagnostics.
+  };
+
+  /**
    * @brief Abstract display capture backend used by the streaming pipeline.
    */
   class display_t {
@@ -776,6 +785,50 @@ namespace platf {
      */
     virtual bool is_codec_supported(std::string_view name, const ::video::config_t &config) {
       return true;
+    }
+
+    /**
+     * @brief Return the platform LUID of the graphics adapter backing this display capture, or `0` if unavailable.
+     */
+    virtual uint64_t adapter_luid() const {
+      return 0;
+    }
+
+    /**
+     * @brief Enumerate hardware graphics adapters available for encoding on this host.
+     */
+    virtual std::vector<adapter_info_t> enumerate_encode_adapters() const {
+      return {};
+    }
+
+    /**
+     * @brief Check whether a codec is supported on the specified encode adapter LUID (`0` = capture adapter).
+     */
+    virtual bool is_codec_supported_on_adapter(uint64_t encode_adapter_luid, std::string_view name, const ::video::config_t &config) {
+      if (encode_adapter_luid == 0 || encode_adapter_luid == adapter_luid()) {
+        return is_codec_supported(name, config);
+      }
+      return false;
+    }
+
+    /**
+     * @brief Create an AVCodec encode device targeting `encode_adapter_luid` (`0` = capture adapter).
+     */
+    virtual std::unique_ptr<avcodec_encode_device_t> make_avcodec_encode_device_on_adapter(pix_fmt_e pix_fmt, uint64_t encode_adapter_luid) {
+      if (encode_adapter_luid == 0 || encode_adapter_luid == adapter_luid()) {
+        return make_avcodec_encode_device(pix_fmt);
+      }
+      return nullptr;
+    }
+
+    /**
+     * @brief Create an NVENC encode device targeting `encode_adapter_luid` (`0` = capture adapter).
+     */
+    virtual std::unique_ptr<nvenc_encode_device_t> make_nvenc_encode_device_on_adapter(pix_fmt_e pix_fmt, uint64_t encode_adapter_luid) {
+      if (encode_adapter_luid == 0 || encode_adapter_luid == adapter_luid()) {
+        return make_nvenc_encode_device(pix_fmt);
+      }
+      return nullptr;
     }
 
     virtual ~display_t() = default;
