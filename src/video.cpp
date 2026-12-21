@@ -8,6 +8,7 @@
 #include <atomic>
 #include <bitset>
 #include <list>
+#include <mutex>
 #include <thread>
 #include <utility>
 
@@ -1468,6 +1469,56 @@ namespace video {
   };
 
   static encoder_t *chosen_encoder;
+  static std::mutex display_target_mutex;  ///< Serializes live retarget reads/writes of `config::video.output_name` and `adapter_name`.
+  static std::atomic<uint64_t> display_target_generation_counter {0};  ///< Monotonic live-retarget counter.
+  static std::atomic<bool> force_encoder_reprobe {false};  ///< Forces `probe_encoders()` on the next idle launch after retarget.
+
+  display_target_t current_display_target() {
+    std::lock_guard lock {display_target_mutex};
+    return display_target_t {
+      config::video.output_name,
+      config::video.adapter_name,
+      display_target_generation_counter.load(std::memory_order_acquire),
+    };
+  }
+
+  config::video_t current_video_config() {
+    std::lock_guard lock {display_target_mutex};
+    return config::video;
+  }
+
+  uint64_t display_target_generation() {
+    return display_target_generation_counter.load(std::memory_order_acquire);
+  }
+
+  display_target_t set_display_target(
+    const std::string_view output_name,
+    const std::optional<std::string_view> adapter_name
+  ) {
+    std::lock_guard lock {display_target_mutex};
+    config::video.output_name.assign(output_name);
+    if (adapter_name.has_value()) {
+      config::video.adapter_name.assign(*adapter_name);
+    }
+    force_encoder_reprobe.store(true, std::memory_order_release);
+    const auto gen = display_target_generation_counter.fetch_add(1, std::memory_order_acq_rel) + 1;
+    return display_target_t {
+      config::video.output_name,
+      config::video.adapter_name,
+      gen,
+    };
+  }
+
+  void apply_retarget_state(
+    const std::string_view configured_output_name,
+    int &current_display_index,
+    bool &following_configured,
+    bool &waiting_for_configured
+  ) {
+    current_display_index = -1;
+    following_configured = !configured_output_name.empty() && configured_output_name != "0"sv;
+    waiting_for_configured = false;
+  }
   int active_hevc_mode;  ///< HEVC mode selected by the most recent encoder probe.
   int active_av1_mode;  ///< AV1 mode selected by the most recent encoder probe.
   bool last_encoder_probe_supported_ref_frames_invalidation = false;  ///< Whether the last probe found reference-frame invalidation support.
@@ -1539,7 +1590,8 @@ namespace video {
       }
 
       current_display_index = std::clamp(*switch_display_event->pop(), 0, static_cast<int>(display_names.size()) - 1);
-      const auto output_name {display_device::map_output_name(config::video.output_name)};
+      const auto target = current_display_target();
+      const auto output_name {display_device::map_output_name(target.output_name)};
       following_configured = !output_name.empty() && display_names[current_display_index] == output_name;
       waiting_for_configured = false;
       return true;
@@ -1574,7 +1626,7 @@ namespace video {
         BOOST_LOG(error) << "No displays were found after reenumeration!"sv;
       }
       display_names = std::move(old_display_names);
-      return !following_configured;
+      return !following_configured && current_display_index >= 0 && std::cmp_less(current_display_index, display_names.size());
     }
     if (display_names.empty()) {
       display_names.emplace_back(output_name);
@@ -1649,19 +1701,20 @@ namespace video {
     std::vector<std::string> &display_names,
     int &current_display_index,
     bool &following_configured,
-    bool &waiting_for_configured
+    bool &waiting_for_configured,
+    const std::string_view configured_output_name
   ) {
     return refresh_displays_with_callbacks(
       display_names,
       current_display_index,
       following_configured,
       waiting_for_configured,
-      config::video.output_name,
+      configured_output_name,
       [dev_type]() {
         return platf::display_names(dev_type);
       },
-      []() {
-        return display_device::map_output_name(config::video.output_name);
+      [configured_output_name]() {
+        return display_device::map_output_name(std::string {configured_output_name});
       }
     );
   }
@@ -1709,7 +1762,16 @@ namespace video {
     int display_p = -1;
     bool following_configured_display = false;
     bool waiting_for_configured_display = false;
-    refresh_displays(encoder.platform_formats->dev_type, display_names, display_p, following_configured_display, waiting_for_configured_display);
+    const auto initial_target = current_display_target();
+    uint64_t applied_target_generation = initial_target.generation;
+    refresh_displays(
+      encoder.platform_formats->dev_type,
+      display_names,
+      display_p,
+      following_configured_display,
+      waiting_for_configured_display,
+      initial_target.output_name
+    );
     auto disp = platf::display(encoder.platform_formats->dev_type, display_names[display_p], capture_ctxs.front().config);
     if (!disp) {
       return;
@@ -1843,7 +1905,7 @@ namespace video {
           capture_ctxs.emplace_back(std::move(*capture_ctx_queue->pop()));
         }
 
-        if (switch_display_event->peek()) {
+        if (switch_display_event->peek() || display_target_generation() != applied_target_generation) {
           artificial_reinit = true;
           return false;
         }
@@ -1897,13 +1959,25 @@ namespace video {
               // only support a single display session per device/application.
               disp.reset();
 
+              const auto target = current_display_target();
+              if (target.generation != applied_target_generation) {
+                apply_retarget_state(
+                  target.output_name,
+                  display_p,
+                  following_configured_display,
+                  waiting_for_configured_display
+                );
+                applied_target_generation = target.generation;
+              }
+
               // Refresh display names since a display removal might have caused the reinitialization
               const bool display_ready = refresh_displays(
                 encoder.platform_formats->dev_type,
                 display_names,
                 display_p,
                 following_configured_display,
-                waiting_for_configured_display
+                waiting_for_configured_display,
+                target.output_name
               );
 
               // Process any pending display switch with the new list of displays
@@ -1923,6 +1997,9 @@ namespace video {
               // reset_display() will sleep between retries
               reset_display(disp, encoder.platform_formats->dev_type, display_names[display_p], capture_ctxs.front().config);
               if (disp) {
+                if (display_target_generation() != applied_target_generation) {
+                  continue;
+                }
                 break;
               }
             }
@@ -2822,7 +2899,8 @@ namespace video {
     std::vector<std::string> &display_names,
     int &display_p,
     bool &following_configured_display,
-    bool &waiting_for_configured_display
+    bool &waiting_for_configured_display,
+    uint64_t &applied_target_generation
   ) {
     const auto &encoder = *chosen_encoder;
 
@@ -2840,6 +2918,9 @@ namespace video {
     }
 
     while (encode_session_ctx_queue.running()) {
+      // Release any previously opened display session before re-enumerating displays on retry.
+      disp.reset();
+
       // Drain sessions that requested shutdown while waiting for a display to return
       KITTY_WHILE_LOOP(auto pos = std::begin(synced_session_ctxs), pos != std::end(synced_session_ctxs), {
         if ((*pos)->shutdown_event->peek()) {
@@ -2853,13 +2934,25 @@ namespace video {
         return encode_e::ok;
       }
 
+      const auto target = current_display_target();
+      if (target.generation != applied_target_generation) {
+        apply_retarget_state(
+          target.output_name,
+          display_p,
+          following_configured_display,
+          waiting_for_configured_display
+        );
+        applied_target_generation = target.generation;
+      }
+
       // Refresh display names since a display removal might have caused the reinitialization
       const bool display_ready = refresh_displays(
         encoder.platform_formats->dev_type,
         display_names,
         display_p,
         following_configured_display,
-        waiting_for_configured_display
+        waiting_for_configured_display,
+        target.output_name
       );
 
       // Process any pending display switch with the new list of displays
@@ -2879,6 +2972,9 @@ namespace video {
       // reset_display() will sleep between retries
       reset_display(disp, encoder.platform_formats->dev_type, display_names[display_p], synced_session_ctxs.front()->config);
       if (disp) {
+        if (display_target_generation() != applied_target_generation) {
+          continue;
+        }
         break;
       }
     }
@@ -2969,7 +3065,7 @@ namespace video {
           ++pos;
         })
 
-        if (switch_display_event->peek()) {
+        if (switch_display_event->peek() || display_target_generation() != applied_target_generation) {
           ec = platf::capture_e::reinit;
           return false;
         }
@@ -3028,7 +3124,8 @@ namespace video {
     int display_p = -1;
     bool following_configured_display = false;
     bool waiting_for_configured_display = false;
-    while (encode_run_sync(synced_session_ctxs, ctx, display_names, display_p, following_configured_display, waiting_for_configured_display) == encode_e::reinit) {}
+    uint64_t applied_target_generation = display_target_generation();
+    while (encode_run_sync(synced_session_ctxs, ctx, display_names, display_p, following_configured_display, waiting_for_configured_display, applied_target_generation) == encode_e::reinit) {}
   }
 
   /**
@@ -3232,7 +3329,8 @@ namespace video {
    * @brief Validate encoder before it is used.
    */
   bool validate_encoder(encoder_t &encoder, bool expect_failure) {
-    const auto output_name {display_device::map_output_name(config::video.output_name)};
+    const auto target = current_display_target();
+    const auto output_name {display_device::map_output_name(target.output_name)};
     std::shared_ptr<platf::display_t> disp;
 
     BOOST_LOG(info) << "Trying encoder ["sv << encoder.name << ']';
@@ -3438,7 +3536,8 @@ namespace video {
     auto encoder_list = encoders;
 
     // If we already have a good encoder, check to see if another probe is required
-    if (chosen_encoder && !(chosen_encoder->flags & ALWAYS_REPROBE) && !platf::needs_encoder_reenumeration()) {
+    const bool reprobe_requested = force_encoder_reprobe.exchange(false, std::memory_order_acq_rel);
+    if (chosen_encoder && !(chosen_encoder->flags & ALWAYS_REPROBE) && !reprobe_requested && !platf::needs_encoder_reenumeration()) {
       return 0;
     }
 
@@ -3581,9 +3680,10 @@ namespace video {
     }
 
     if (chosen_encoder == nullptr) {
-      const auto output_name {display_device::map_output_name(config::video.output_name)};
+      const auto target = current_display_target();
+      const auto output_name {display_device::map_output_name(target.output_name)};
       BOOST_LOG(fatal) << "Unable to find display or encoder during startup."sv;
-      if (!config::video.adapter_name.empty() || !output_name.empty()) {
+      if (!target.adapter_name.empty() || !output_name.empty()) {
         BOOST_LOG(fatal) << "Please ensure your manually chosen GPU and monitor are connected and powered on."sv;
       } else {
         BOOST_LOG(fatal) << "Please check that a display is connected and powered on."sv;

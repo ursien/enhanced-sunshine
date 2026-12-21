@@ -1384,7 +1384,8 @@ namespace nvhttp {
       // We want to prepare display only if there are no active sessions at
       // the moment. This should be done before probing encoders as it could
       // change the active displays.
-      display_device::configure_display(config::video, *launch_session);
+      const auto video_cfg = video::current_video_config();
+      display_device::configure_display(video_cfg, *launch_session);
 
       // Probe encoders again before streaming to ensure our chosen
       // encoder matches the active GPU (which could have changed
@@ -1496,7 +1497,8 @@ namespace nvhttp {
       // We want to prepare display only if there are no active sessions at
       // the moment. This should be done before probing encoders as it could
       // change the active displays.
-      display_device::configure_display(config::video, *launch_session);
+      const auto video_cfg = video::current_video_config();
+      display_device::configure_display(video_cfg, *launch_session);
 
       // Probe encoders again before streaming to ensure our chosen
       // encoder matches the active GPU (which could have changed
@@ -1566,6 +1568,91 @@ namespace nvhttp {
 
     // The config needs to be reverted regardless of whether "proc::proc.terminate()" was called or not.
     display_device::revert_configuration();
+  }
+
+  /**
+   * @brief Retarget the captured display in-place without restarting Sunshine or dropping the stream.
+   *
+   * Restricted to loopback mTLS peers (Hydra Front Door). Accepts a JSON body containing
+   * `output_name` (required string) and optional `adapter_name` (string or null to clear).
+   *
+   * @param response HTTP response object to populate.
+   * @param request HTTP request data from the local client.
+   */
+  void hydra_retarget(resp_https_t response, req_https_t request) {
+    print_req<SunshineHTTPS>(request);
+
+    SimpleWeb::CaseInsensitiveMultimap headers;
+    headers.emplace("Content-Type", "application/json");
+    auto write_json = [&](const SimpleWeb::StatusCode status, const nlohmann::json &body) {
+      response->write(status, body.dump(), headers);
+      response->close_connection_after_response = true;
+    };
+
+    if (net::from_address(net::addr_to_normalized_string(request->remote_endpoint().address())) != net::PC) {
+      write_json(
+        SimpleWeb::StatusCode::client_error_forbidden,
+        nlohmann::json {{"status", false}, {"error", "loopback only"}}
+      );
+      return;
+    }
+
+    std::ostringstream body_stream;
+    body_stream << request->content.rdbuf();
+    const auto payload = nlohmann::json::parse(body_stream.str(), nullptr, false);
+    if (payload.is_discarded() || !payload.is_object()) {
+      write_json(
+        SimpleWeb::StatusCode::client_error_bad_request,
+        nlohmann::json {{"status", false}, {"error", "invalid json"}}
+      );
+      return;
+    }
+
+    const auto output_it = payload.find("output_name");
+    if (output_it == payload.end() || !output_it->is_string()) {
+      write_json(
+        SimpleWeb::StatusCode::client_error_bad_request,
+        nlohmann::json {{"status", false}, {"error", "missing or invalid output_name"}}
+      );
+      return;
+    }
+    const auto output_name = output_it->get<std::string>();
+
+    std::optional<std::string> adapter_storage;
+    std::optional<std::string_view> adapter_view;
+    if (const auto adapter_it = payload.find("adapter_name"); adapter_it != payload.end()) {
+      if (adapter_it->is_string()) {
+        adapter_storage = adapter_it->get<std::string>();
+        adapter_view = *adapter_storage;
+      } else if (adapter_it->is_null()) {
+        adapter_storage = std::string {};
+        adapter_view = *adapter_storage;
+      } else {
+        write_json(
+          SimpleWeb::StatusCode::client_error_bad_request,
+          nlohmann::json {{"status", false}, {"error", "invalid adapter_name"}}
+        );
+        return;
+      }
+    }
+
+    const auto applied = video::set_display_target(output_name, adapter_view);
+    const bool streaming = rtsp_stream::session_count() > 0;
+    BOOST_LOG(info) << "Hydra live retarget applied: output_name=["sv << applied.output_name
+                    << "], adapter_name=["sv << applied.adapter_name
+                    << "], generation="sv << applied.generation
+                    << ", streaming="sv << streaming;
+
+    write_json(
+      SimpleWeb::StatusCode::success_ok,
+      nlohmann::json {
+        {"status", true},
+        {"generation", applied.generation},
+        {"streaming", streaming},
+        {"output_name", applied.output_name},
+        {"adapter_name", applied.adapter_name},
+      }
+    );
   }
 
   /**
@@ -1702,6 +1789,7 @@ namespace nvhttp {
       resume(host_audio, resp, req);
     };
     https_server.resource["^/cancel$"]["GET"] = cancel;
+    https_server.resource["^/api/hydra/retarget$"]["POST"] = hydra_retarget;
 
     https_server.config.reuse_address = true;
     https_server.config.address = net::get_bind_address(address_family);

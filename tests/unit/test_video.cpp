@@ -627,6 +627,174 @@ TEST(VideoRefreshDisplaysTest, StaysOnManuallySwitchedDisplayDuringReinit) {
   EXPECT_FALSE(following);
 }
 
+TEST(VideoLiveRetargetTest, RetargetSwitchesBetweenExplicitDisplaysAndWaitsWhenAbsent) {
+  std::vector<std::string> displays {R"(\\.\DISPLAY1)", R"(\\.\DISPLAY10)"};
+  int index = 0;
+  bool following = true;
+  bool waiting = false;
+
+  // Switch from physical DISPLAY1 to virtual {vdd-guid} which is not yet attached.
+  video::apply_retarget_state("{vdd-guid}", index, following, waiting);
+  EXPECT_EQ(index, -1);
+  EXPECT_TRUE(following);
+  EXPECT_FALSE(waiting);
+
+  EXPECT_FALSE(video::refresh_displays_with_callbacks(
+    displays,
+    index,
+    following,
+    waiting,
+    "{vdd-guid}",
+    []() {
+      return std::vector<std::string> {R"(\\.\DISPLAY1)"};
+    },
+    []() {
+      return std::string {};
+    }
+  ));
+  EXPECT_EQ(index, -1);
+  EXPECT_TRUE(following);
+  EXPECT_TRUE(waiting);
+
+  // Once {vdd-guid} attaches, capture resolves onto it without index-0 fallback.
+  ASSERT_TRUE(video::refresh_displays_with_callbacks(
+    displays,
+    index,
+    following,
+    waiting,
+    "{vdd-guid}",
+    []() {
+      return std::vector<std::string> {R"(\\.\DISPLAY1)", R"(\\.\DISPLAY10)"};
+    },
+    []() {
+      return std::string {R"(\\.\DISPLAY10)"};
+    }
+  ));
+  EXPECT_EQ(index, 1);
+  EXPECT_EQ(displays[index], R"(\\.\DISPLAY10)");
+  EXPECT_TRUE(following);
+  EXPECT_FALSE(waiting);
+}
+
+TEST(VideoLiveRetargetTest, RetargetHandlesFallbackZeroAndExplicitTransitions) {
+  std::vector<std::string> displays {R"(\\.\DISPLAY1)", R"(\\.\DISPLAY10)"};
+  int index = 0;
+  bool following = false;  // Started on "0" fallback or after manual hotkey switch.
+  bool waiting = false;
+
+  // Retargeting from "0" -> explicit {vdd-guid} must re-enable configured following.
+  video::apply_retarget_state("{vdd-guid}", index, following, waiting);
+  ASSERT_TRUE(video::refresh_displays_with_callbacks(
+    displays,
+    index,
+    following,
+    waiting,
+    "{vdd-guid}",
+    []() {
+      return std::vector<std::string> {R"(\\.\DISPLAY1)", R"(\\.\DISPLAY10)"};
+    },
+    []() {
+      return std::string {R"(\\.\DISPLAY10)"};
+    }
+  ));
+  EXPECT_EQ(index, 1);
+  EXPECT_TRUE(following);
+
+  // Retargeting from {vdd-guid} -> "0" switches cleanly back to unconfigured primary index 0.
+  video::apply_retarget_state("0", index, following, waiting);
+  EXPECT_FALSE(following);
+  ASSERT_TRUE(video::refresh_displays_with_callbacks(
+    displays,
+    index,
+    following,
+    waiting,
+    "0",
+    []() {
+      return std::vector<std::string> {R"(\\.\DISPLAY1)", R"(\\.\DISPLAY10)"};
+    },
+    []() {
+      return std::string {};
+    }
+  ));
+  EXPECT_EQ(index, 0);
+  EXPECT_EQ(displays[index], R"(\\.\DISPLAY1)");
+  EXPECT_FALSE(following);
+}
+
+TEST(VideoLiveRetargetTest, SetDisplayTargetUpdatesGenerationAndAdapterSemantics) {
+  const auto saved = video::current_display_target();
+  const auto base_gen = video::display_target_generation();
+
+  const auto first = video::set_display_target("{phys-guid}", "NVIDIA GeForce RTX 5090");
+  EXPECT_EQ(first.generation, base_gen + 1);
+  EXPECT_EQ(first.output_name, "{phys-guid}");
+  EXPECT_EQ(first.adapter_name, "NVIDIA GeForce RTX 5090");
+
+  // Omitting adapter_name preserves the existing adapter filter.
+  const auto second = video::set_display_target("{vdd-guid}");
+  EXPECT_EQ(second.generation, base_gen + 2);
+  EXPECT_EQ(second.output_name, "{vdd-guid}");
+  EXPECT_EQ(second.adapter_name, "NVIDIA GeForce RTX 5090");
+
+  // Passing an empty adapter_name explicitly clears the adapter filter.
+  const auto third = video::set_display_target("{vdd-guid-2}", std::string_view {});
+  EXPECT_EQ(third.generation, base_gen + 3);
+  EXPECT_EQ(third.output_name, "{vdd-guid-2}");
+  EXPECT_TRUE(third.adapter_name.empty());
+  EXPECT_EQ(video::display_target_generation(), base_gen + 3);
+
+  // Restore prior global config state so subsequent tests see the original config.
+  (void) video::set_display_target(saved.output_name, std::string_view {saved.adapter_name});
+}
+
+TEST(VideoLiveRetargetTest, RetargetToZeroWaitsOnTransientEmptyEnumeration) {
+  std::vector<std::string> displays {R"(\\.\DISPLAY1)", R"(\\.\DISPLAY10)"};
+  int index = 1;
+  bool following = true;
+  bool waiting = false;
+
+  // Retarget from an explicit virtual display back to unconfigured primary ("0") sets index = -1.
+  video::apply_retarget_state("0", index, following, waiting);
+  EXPECT_EQ(index, -1);
+  EXPECT_FALSE(following);
+
+  // If enum_displays() transiently returns empty during a mode/desktop transition, refresh must
+  // return false so callers retry instead of indexing displays[-1].
+  EXPECT_FALSE(video::refresh_displays_with_callbacks(
+    displays,
+    index,
+    following,
+    waiting,
+    "0",
+    []() {
+      return std::vector<std::string> {};
+    },
+    []() {
+      return std::string {};
+    }
+  ));
+  EXPECT_EQ(index, -1);
+  EXPECT_FALSE(following);
+
+  // Once displays reappear, initial selection resolves cleanly to index 0.
+  ASSERT_TRUE(video::refresh_displays_with_callbacks(
+    displays,
+    index,
+    following,
+    waiting,
+    "0",
+    []() {
+      return std::vector<std::string> {R"(\\.\DISPLAY1)", R"(\\.\DISPLAY10)"};
+    },
+    []() {
+      return std::string {};
+    }
+  ));
+  EXPECT_EQ(index, 0);
+  EXPECT_EQ(displays[index], R"(\\.\DISPLAY1)");
+  EXPECT_FALSE(following);
+}
+
 #ifdef _WIN32
 TEST(VideoRefreshDisplaysTest, DxgiDuplicationTestAcceptsAccessDeniedOnlyDuringEnumeration) {
   // Capturable outputs are accepted in both enumeration and capture open.

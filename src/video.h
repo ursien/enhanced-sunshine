@@ -6,6 +6,7 @@
 
 // standard includes
 #include <chrono>
+#include <cstdint>
 #include <functional>
 #include <optional>
 #include <string>
@@ -13,6 +14,7 @@
 #include <vector>
 
 // local includes
+#include "config.h"
 #include "input.h"
 #include "platform/common.h"
 #include "thread_safe.h"
@@ -67,6 +69,67 @@ namespace video {
    * @return FFmpeg H.264 profile applied to the codec context.
    */
   int select_h264_profile(std::string_view encoder_name, const config_t &config, int amd_coder);
+
+  /**
+   * @brief Thread-safe snapshot of the configured capture display target.
+   */
+  struct display_target_t {
+    std::string output_name;  ///< Configured display output identifier (`""` or `"0"` = default primary).
+    std::string adapter_name;  ///< Optional DXGI adapter description filter (`""` = search all adapters).
+    uint64_t generation = 0;  ///< Monotonic retarget generation counter.
+  };
+
+  /**
+   * @brief Return a thread-safe snapshot of the current capture display target.
+   *
+   * @return Snapshot containing `output_name`, `adapter_name`, and the current retarget generation.
+   */
+  display_target_t current_display_target();
+
+  /**
+   * @brief Return a thread-safe copy of `config::video` synchronized with live retarget updates.
+   *
+   * @return Copy of `config::video` taken while holding the display-target mutex.
+   */
+  config::video_t current_video_config();
+
+  /**
+   * @brief Return the current monotonic retarget generation counter without locking.
+   *
+   * @return Monotonic generation counter incremented by `set_display_target()`.
+   */
+  uint64_t display_target_generation();
+
+  /**
+   * @brief Atomically update the configured capture display target and request live re-init.
+   *
+   * Updates `config::video.output_name` (and optionally `config::video.adapter_name`), advances the
+   * monotonic retarget generation so any active capture loop interrupts and switches cleanly without
+   * dropping the client session, and marks encoders for re-probing before the next idle session launch.
+   *
+   * @param output_name New configured display output identifier (`""` or `"0"` for unconfigured primary).
+   * @param adapter_name Optional new DXGI adapter description (`std::nullopt` leaves unchanged; empty string clears).
+   * @return Applied target snapshot including the new generation counter.
+   */
+  display_target_t set_display_target(
+    std::string_view output_name,
+    std::optional<std::string_view> adapter_name = std::nullopt
+  );
+
+  /**
+   * @brief Reset capture-loop display tracking state when a live retarget generation arrives.
+   *
+   * @param configured_output_name Newly configured `output_name` value.
+   * @param current_display_index Reset to `-1` so re-resolution targets the new output.
+   * @param following_configured Set `true` for an explicit output target, `false` for `""` or `"0"`.
+   * @param waiting_for_configured Cleared so the new target is evaluated freshly.
+   */
+  void apply_retarget_state(
+    std::string_view configured_output_name,
+    int &current_display_index,
+    bool &following_configured,
+    bool &waiting_for_configured
+  );
 
   /**
    * @brief Refresh display names and select the next display index to capture.
