@@ -24,6 +24,16 @@ extern "C" {
 #include <src/config.h>
 #include <src/video.h>
 
+#ifdef _WIN32
+  // platform includes
+  #include <dxgi.h>
+  #include <winerror.h>
+
+namespace platf::dxgi {
+  bool accept_duplication_test_status(HRESULT status, bool enumeration_only);
+}  // namespace platf::dxgi
+#endif
+
 using namespace std::literals;
 
 struct EncoderTest: PlatformTestSuite, testing::WithParamInterface<video::encoder_t *> {
@@ -409,3 +419,230 @@ TEST(SoftwareEncoderConversion, Bgr0AndNv12) {
   fallback_nv12_img.row_pitch = w;
   EXPECT_EQ(device.convert(fallback_nv12_img), 0);
 }
+
+TEST(VideoRefreshDisplaysTest, FollowsConfiguredDisplayAcrossGdiRenameAndReuse) {
+  std::vector<std::string> displays;
+  int index = -1;
+  bool following = false;
+  bool waiting = false;
+
+  ASSERT_TRUE(video::refresh_displays_with_callbacks(
+    displays,
+    index,
+    following,
+    waiting,
+    "{vdd-guid}",
+    []() {
+      return std::vector<std::string> {R"(\\.\DISPLAY3)", R"(\\.\DISPLAY10)"};
+    },
+    []() {
+      return std::string {R"(\\.\DISPLAY10)"};
+    }
+  ));
+  EXPECT_EQ(index, 1);
+  EXPECT_TRUE(following);
+  EXPECT_FALSE(waiting);
+
+  // Even when another display inherits the old GDI name, follow the remapped output_name.
+  ASSERT_TRUE(video::refresh_displays_with_callbacks(
+    displays,
+    index,
+    following,
+    waiting,
+    "{vdd-guid}",
+    []() {
+      return std::vector<std::string> {R"(\\.\DISPLAY3)", R"(\\.\DISPLAY10)", R"(\\.\DISPLAY13)"};
+    },
+    []() {
+      return std::string {R"(\\.\DISPLAY13)"};
+    }
+  ));
+  EXPECT_EQ(index, 2);
+  EXPECT_EQ(displays[index], R"(\\.\DISPLAY13)");
+  EXPECT_TRUE(following);
+  EXPECT_FALSE(waiting);
+}
+
+TEST(VideoRefreshDisplaysTest, WaitsWithoutIndexZeroFallbackWhenConfiguredDisplayUnavailable) {
+  std::vector<std::string> displays;
+  int index = -1;
+  bool following = false;
+  bool waiting = false;
+
+  ASSERT_TRUE(video::refresh_displays_with_callbacks(
+    displays,
+    index,
+    following,
+    waiting,
+    "{vdd-guid}",
+    []() {
+      return std::vector<std::string> {R"(\\.\DISPLAY3)", R"(\\.\DISPLAY10)"};
+    },
+    []() {
+      return std::string {R"(\\.\DISPLAY10)"};
+    }
+  ));
+  EXPECT_EQ(index, 1);
+  EXPECT_TRUE(following);
+
+  // Target disappears while other displays stay active: wait rather than jumping to index 0.
+  EXPECT_FALSE(video::refresh_displays_with_callbacks(
+    displays,
+    index,
+    following,
+    waiting,
+    "{vdd-guid}",
+    []() {
+      return std::vector<std::string> {R"(\\.\DISPLAY3)", R"(\\.\DISPLAY2)"};
+    },
+    []() {
+      return std::string {};
+    }
+  ));
+  EXPECT_EQ(index, -1);
+  EXPECT_TRUE(following);
+  EXPECT_TRUE(waiting);
+
+  // Transient total enumeration loss while waiting stays in wait state safely.
+  EXPECT_FALSE(video::refresh_displays_with_callbacks(
+    displays,
+    index,
+    following,
+    waiting,
+    "{vdd-guid}",
+    []() {
+      return std::vector<std::string> {};
+    },
+    []() {
+      return std::string {};
+    }
+  ));
+  EXPECT_EQ(index, -1);
+  EXPECT_TRUE(following);
+  EXPECT_TRUE(waiting);
+
+  // Target returns under a new GDI name: resume on it automatically.
+  ASSERT_TRUE(video::refresh_displays_with_callbacks(
+    displays,
+    index,
+    following,
+    waiting,
+    "{vdd-guid}",
+    []() {
+      return std::vector<std::string> {R"(\\.\DISPLAY3)", R"(\\.\DISPLAY2)", R"(\\.\DISPLAY13)"};
+    },
+    []() {
+      return std::string {R"(\\.\DISPLAY13)"};
+    }
+  ));
+  EXPECT_EQ(index, 2);
+  EXPECT_EQ(displays[index], R"(\\.\DISPLAY13)");
+  EXPECT_TRUE(following);
+  EXPECT_FALSE(waiting);
+}
+
+TEST(VideoRefreshDisplaysTest, PreservesStockFallbackWhenOutputNameUnconfiguredOrLegacy) {
+  std::vector<std::string> displays;
+  int index = -1;
+  bool following = false;
+  bool waiting = false;
+
+  ASSERT_TRUE(video::refresh_displays_with_callbacks(
+    displays,
+    index,
+    following,
+    waiting,
+    "0",
+    []() {
+      return std::vector<std::string> {R"(\\.\DISPLAY3)", R"(\\.\DISPLAY2)"};
+    },
+    []() {
+      return std::string {};
+    }
+  ));
+  EXPECT_EQ(index, 0);
+  EXPECT_FALSE(following);
+
+  // While the active display stays enumerated (even if its index shifts or it transiently
+  // returns E_ACCESSDENIED during enumeration), stay on it instead of jumping to index 0.
+  ASSERT_TRUE(video::refresh_displays_with_callbacks(
+    displays,
+    index,
+    following,
+    waiting,
+    "0",
+    []() {
+      return std::vector<std::string> {R"(\\.\DISPLAY2)", R"(\\.\DISPLAY3)"};
+    },
+    []() {
+      return std::string {};
+    }
+  ));
+  EXPECT_EQ(index, 1);
+  EXPECT_EQ(displays[index], R"(\\.\DISPLAY3)");
+  EXPECT_FALSE(following);
+  EXPECT_FALSE(waiting);
+
+  // Previous display disappears: stock index-0 fallback applies unchanged.
+  ASSERT_TRUE(video::refresh_displays_with_callbacks(
+    displays,
+    index,
+    following,
+    waiting,
+    "0",
+    []() {
+      return std::vector<std::string> {R"(\\.\DISPLAY2)"};
+    },
+    []() {
+      return std::string {};
+    }
+  ));
+  EXPECT_EQ(index, 0);
+  EXPECT_EQ(displays[index], R"(\\.\DISPLAY2)");
+  EXPECT_FALSE(following);
+  EXPECT_FALSE(waiting);
+}
+
+TEST(VideoRefreshDisplaysTest, StaysOnManuallySwitchedDisplayDuringReinit) {
+  std::vector<std::string> displays {R"(\\.\DISPLAY3)", R"(\\.\DISPLAY10)"};
+  int index = 0;  // User explicitly switched away from configured DISPLAY10 to DISPLAY3.
+  bool following = false;
+  bool waiting = false;
+
+  ASSERT_TRUE(video::refresh_displays_with_callbacks(
+    displays,
+    index,
+    following,
+    waiting,
+    "{vdd-guid}",
+    []() {
+      return std::vector<std::string> {R"(\\.\DISPLAY3)", R"(\\.\DISPLAY10)"};
+    },
+    []() {
+      return std::string {R"(\\.\DISPLAY10)"};
+    }
+  ));
+  EXPECT_EQ(index, 0);
+  EXPECT_EQ(displays[index], R"(\\.\DISPLAY3)");
+  EXPECT_FALSE(following);
+}
+
+#ifdef _WIN32
+TEST(VideoRefreshDisplaysTest, DxgiDuplicationTestAcceptsAccessDeniedOnlyDuringEnumeration) {
+  // Capturable outputs are accepted in both enumeration and capture open.
+  EXPECT_TRUE(platf::dxgi::accept_duplication_test_status(S_OK, true));
+  EXPECT_TRUE(platf::dxgi::accept_duplication_test_status(S_OK, false));
+
+  // Transient E_ACCESSDENIED (e.g. mode switch or secure desktop) keeps an attached
+  // output enumerated, while actual capture open still fails so the re-init loop retries.
+  EXPECT_TRUE(platf::dxgi::accept_duplication_test_status(E_ACCESSDENIED, true));
+  EXPECT_FALSE(platf::dxgi::accept_duplication_test_status(E_ACCESSDENIED, false));
+
+  // Permanent or incompatible duplication errors stay excluded during enumeration and open.
+  EXPECT_FALSE(platf::dxgi::accept_duplication_test_status(DXGI_ERROR_UNSUPPORTED, true));
+  EXPECT_FALSE(platf::dxgi::accept_duplication_test_status(DXGI_ERROR_UNSUPPORTED, false));
+  EXPECT_FALSE(platf::dxgi::accept_duplication_test_status(E_INVALIDARG, true));
+  EXPECT_FALSE(platf::dxgi::accept_duplication_test_status(DXGI_ERROR_NOT_CURRENTLY_AVAILABLE, true));
+  EXPECT_FALSE(platf::dxgi::accept_duplication_test_status(DXGI_ERROR_SESSION_DISCONNECTED, true));
+}
+#endif

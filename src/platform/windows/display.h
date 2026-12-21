@@ -820,4 +820,20 @@ namespace platf::dxgi {
      */
     capture_e release_snapshot() override;
   };
+
+  /**
+   * @brief Decide whether a DuplicateOutput() test result should include the output.
+   *
+   * During display enumeration (`enumeration_only == true`), `E_ACCESSDENIED` indicates
+   * the attached output is present on the desktop but temporarily refuses duplication
+   * (for example during a mode switch or secure-desktop transition). Keeping it in the
+   * enumerated list prevents capture re-init from falling back to another monitor while
+   * the existing capture loop retries until duplication succeeds. Actual capture open
+   * (`enumeration_only == false`) still requires `DuplicateOutput()` to succeed.
+   *
+   * @param status HRESULT returned by `IDXGIOutput1::DuplicateOutput()`.
+   * @param enumeration_only Whether the test is occurring for display enumeration only.
+   * @return `true` when the output should be accepted for this test mode.
+   */
+  bool accept_duplication_test_status(HRESULT status, bool enumeration_only);
 }  // namespace platf::dxgi

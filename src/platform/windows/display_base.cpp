@@ -354,14 +354,21 @@ namespace platf::dxgi {
     return capture_e::ok;
   }
 
+  bool accept_duplication_test_status(HRESULT status, bool enumeration_only) {
+    return SUCCEEDED(status) || (enumeration_only && status == E_ACCESSDENIED);
+  }
+
   /**
    * @brief Tests to determine if the Desktop Duplication API can capture the given output.
-   * @details When testing for enumeration only, we avoid resyncing the thread desktop.
+   * @details When testing for enumeration only, we avoid resyncing the thread desktop and
+   *          keep attached outputs that transiently return `E_ACCESSDENIED` so capture
+   *          re-init retries them instead of falling back to another display.
    * @param adapter The DXGI adapter to use for capture.
    * @param output The DXGI output to capture.
    * @param enumeration_only Specifies whether this test is occurring for display enumeration.
    *
-   * @return True when Desktop Duplication can capture the requested output.
+   * @return True when Desktop Duplication can capture the requested output, or during
+   *         enumeration when an attached output transiently returns `E_ACCESSDENIED`.
    */
   bool test_dxgi_duplication(adapter_t &adapter, output_t &output, bool enumeration_only) {
     D3D_FEATURE_LEVEL featureLevels[] {
@@ -411,17 +418,14 @@ namespace platf::dxgi {
       }
 
       status = output1->DuplicateOutput((IUnknown *) device.get(), &dup);
-      if (SUCCEEDED(status)) {
+      if (accept_duplication_test_status(status, enumeration_only)) {
+        if (FAILED(status)) {
+          BOOST_LOG(debug) << "DuplicateOutput() test returned E_ACCESSDENIED during enumeration; keeping output for capture retry"sv;
+        }
         return true;
       }
 
-      // If we're not resyncing the thread desktop and we don't have permission to
-      // capture the current desktop, just bail immediately. Retrying won't help.
-      if (enumeration_only && status == E_ACCESSDENIED) {
-        break;
-      } else {
-        std::this_thread::sleep_for(200ms);
-      }
+      std::this_thread::sleep_for(200ms);
     }
 
     BOOST_LOG(error) << "DuplicateOutput() test failed [0x"sv << util::hex(status).to_string_view() << ']';

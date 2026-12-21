@@ -6,7 +6,11 @@
 
 // standard includes
 #include <chrono>
+#include <functional>
+#include <optional>
+#include <string>
 #include <string_view>
+#include <vector>
 
 // local includes
 #include "input.h"
@@ -63,6 +67,33 @@ namespace video {
    * @return FFmpeg H.264 profile applied to the codec context.
    */
   int select_h264_profile(std::string_view encoder_name, const config_t &config, int amd_coder);
+
+  /**
+   * @brief Refresh display names and select the next display index to capture.
+   *
+   * When capture is following the configured `output_name`, re-resolves it against the refreshed
+   * display list so GDI/display renumbering is followed, and returns `false` while the configured
+   * display is temporarily absent instead of silently falling back to index `0`. When no configured
+   * output is being followed, preserves the stock fallback to index `0`.
+   *
+   * @param display_names Current display list, updated with the refreshed list.
+   * @param current_display_index Selected display index, or `-1` before initial selection or while waiting.
+   * @param following_configured Tracks whether capture is currently following the configured `output_name`.
+   * @param waiting_for_configured Tracks whether capture is already waiting for the configured display to return.
+   * @param configured_output_name Raw configured `output_name` value, used for logging.
+   * @param enum_displays Callback returning the currently enumerated display names.
+   * @param map_configured_output Callback mapping the configured `output_name` to a display name.
+   * @return `true` when `display_names[current_display_index]` is ready to open; `false` to wait and retry.
+   */
+  bool refresh_displays_with_callbacks(
+    std::vector<std::string> &display_names,
+    int &current_display_index,
+    bool &following_configured,
+    bool &waiting_for_configured,
+    std::string_view configured_output_name,
+    const std::function<std::vector<std::string>()> &enum_displays,
+    const std::function<std::string()> &map_configured_output
+  );
 
   /**
    * @brief Map an FFmpeg hardware device type to Sunshine's memory type.

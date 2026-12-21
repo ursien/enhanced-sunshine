@@ -1495,58 +1495,175 @@ namespace video {
     }
   }
 
-  /**
-   * @brief Update the list of display names before or during a stream.
-   * @details This will attempt to keep `current_display_index` pointing at the same display.
-   * @param dev_type The encoder device type used for display lookup.
-   * @param display_names The list of display names to repopulate.
-   * @param current_display_index The current display index or -1 if not yet known.
-   */
-  void refresh_displays(platf::mem_type_e dev_type, std::vector<std::string> &display_names, int &current_display_index) {
-    // It is possible that the output name may be empty even if it wasn't before (device disconnected) or vice-versa
-    const auto output_name {display_device::map_output_name(config::video.output_name)};
+  namespace {
+    /**
+     * @brief Find a non-empty display name in the enumerated display list.
+     *
+     * @param display_names Available capture display names.
+     * @param target Display name to match.
+     * @return Zero-based index into `display_names`, or `std::nullopt` when absent or empty.
+     */
+    std::optional<int> find_display_index(const std::vector<std::string> &display_names, const std::string_view target) {
+      if (target.empty()) {
+        return std::nullopt;
+      }
+
+      for (int x = 0; std::cmp_less(x, display_names.size()); ++x) {
+        if (display_names[x] == target) {
+          return x;
+        }
+      }
+
+      return std::nullopt;
+    }
+
+    /**
+     * @brief Apply any pending explicit display switch and update configured-output tracking.
+     *
+     * @param switch_display_event Shared monitor-switch event.
+     * @param display_names Available capture display names.
+     * @param current_display_index Active display index updated when a switch is applied.
+     * @param following_configured Updated to reflect whether the newly selected display is the configured output.
+     * @param waiting_for_configured Cleared when an explicit switch selects an available display.
+     * @return `true` when a new display switch was applied.
+     */
+    bool apply_display_switch(
+      const safe::mail_raw_t::event_t<int> &switch_display_event,
+      const std::vector<std::string> &display_names,
+      int &current_display_index,
+      bool &following_configured,
+      bool &waiting_for_configured
+    ) {
+      if (!switch_display_event->peek() || display_names.empty()) {
+        return false;
+      }
+
+      current_display_index = std::clamp(*switch_display_event->pop(), 0, static_cast<int>(display_names.size()) - 1);
+      const auto output_name {display_device::map_output_name(config::video.output_name)};
+      following_configured = !output_name.empty() && display_names[current_display_index] == output_name;
+      waiting_for_configured = false;
+      return true;
+    }
+  }  // namespace
+
+  bool refresh_displays_with_callbacks(
+    std::vector<std::string> &display_names,
+    int &current_display_index,
+    bool &following_configured,
+    bool &waiting_for_configured,
+    const std::string_view configured_output_name,
+    const std::function<std::vector<std::string>()> &enum_displays,
+    const std::function<std::string()> &map_configured_output
+  ) {
     std::string current_display_name;
 
     // If we have a current display index, let's start with that
-    if (current_display_index >= 0 && current_display_index < display_names.size()) {
+    if (current_display_index >= 0 && std::cmp_less(current_display_index, display_names.size())) {
       current_display_name = display_names.at(current_display_index);
     }
 
-    // Refresh the display names
+    // Refresh the display names before resolving the configured output against the new topology
     auto old_display_names = std::move(display_names);
-    display_names = platf::display_names(dev_type);
+    display_names = enum_displays();
+    // It is possible that the output name may be empty even if it wasn't before (device disconnected) or vice-versa
+    const auto output_name {map_configured_output()};
 
-    // If we now have no displays, let's put the old display array back and fail
+    // If we now have no displays, let's put the old display array back and retry
     if (display_names.empty() && !old_display_names.empty()) {
-      BOOST_LOG(error) << "No displays were found after reenumeration!"sv;
+      if (!waiting_for_configured) {
+        BOOST_LOG(error) << "No displays were found after reenumeration!"sv;
+      }
       display_names = std::move(old_display_names);
-      return;
-    } else if (display_names.empty()) {
+      return !following_configured;
+    }
+    if (display_names.empty()) {
       display_names.emplace_back(output_name);
+      current_display_index = 0;
+      following_configured = !output_name.empty();
+      waiting_for_configured = false;
+      return true;
+    }
+
+    // Initial selection before any display has been captured
+    if (current_display_name.empty() && !following_configured) {
+      if (const auto idx = find_display_index(display_names, output_name); idx.has_value()) {
+        current_display_index = *idx;
+        following_configured = true;
+      } else {
+        current_display_index = 0;
+        following_configured = false;
+      }
+      waiting_for_configured = false;
+      return true;
+    }
+
+    // Re-resolve the configured display on every re-init and wait while it is temporarily absent
+    // instead of silently falling back to index 0 (which may be another display).
+    if (following_configured) {
+      if (const auto idx = find_display_index(display_names, output_name); idx.has_value()) {
+        if (waiting_for_configured) {
+          BOOST_LOG(info) << "Configured display ["sv << configured_output_name << "] is available again as ["sv << output_name << ']';
+        } else if (!current_display_name.empty() && output_name != current_display_name) {
+          BOOST_LOG(info) << "Configured display ["sv << configured_output_name << "] moved from ["sv << current_display_name << "] to ["sv << output_name << ']';
+        }
+        current_display_index = *idx;
+        waiting_for_configured = false;
+        return true;
+      }
+
+      if (!waiting_for_configured) {
+        BOOST_LOG(warning) << "Configured display ["sv << configured_output_name << "] (previous active display ["sv << current_display_name << "]) is temporarily unavailable; waiting for it to return"sv;
+        waiting_for_configured = true;
+      }
+      current_display_index = -1;
+      return false;
     }
 
     // We now have a new display name list, so reset the index back to 0
     current_display_index = 0;
 
     // If we had a name previously, let's try to find it in the new list
-    if (!current_display_name.empty()) {
-      for (int x = 0; x < display_names.size(); ++x) {
-        if (display_names[x] == current_display_name) {
-          current_display_index = x;
-          return;
-        }
-      }
-
-      // The old display was removed, so we'll start back at the first display again
-      BOOST_LOG(warning) << "Previous active display ["sv << current_display_name << "] is no longer present"sv;
-    } else {
-      for (int x = 0; x < display_names.size(); ++x) {
-        if (display_names[x] == output_name) {
-          current_display_index = x;
-          return;
-        }
-      }
+    if (const auto idx = find_display_index(display_names, current_display_name); idx.has_value()) {
+      current_display_index = *idx;
+      return true;
     }
+
+    // The old display was removed, so we'll start back at the first display again
+    BOOST_LOG(warning) << "Previous active display ["sv << current_display_name << "] is no longer present"sv;
+    return true;
+  }
+
+  /**
+   * @brief Update the list of display names before or during a stream.
+   * @details This will attempt to keep `current_display_index` pointing at the same display, or
+   *          wait for a temporarily unavailable configured `output_name`.
+   * @param dev_type The encoder device type used for display lookup.
+   * @param display_names The list of display names to repopulate.
+   * @param current_display_index The current display index or -1 if not yet known.
+   * @param following_configured Tracks whether capture is following the configured `output_name`.
+   * @param waiting_for_configured Tracks whether capture is waiting for the configured display to return.
+   * @return `true` when `display_names[current_display_index]` is ready to open; `false` to wait and retry.
+   */
+  bool refresh_displays(
+    platf::mem_type_e dev_type,
+    std::vector<std::string> &display_names,
+    int &current_display_index,
+    bool &following_configured,
+    bool &waiting_for_configured
+  ) {
+    return refresh_displays_with_callbacks(
+      display_names,
+      current_display_index,
+      following_configured,
+      waiting_for_configured,
+      config::video.output_name,
+      [dev_type]() {
+        return platf::display_names(dev_type);
+      },
+      []() {
+        return display_device::map_output_name(config::video.output_name);
+      }
+    );
   }
 
   /**
@@ -1590,7 +1707,9 @@ namespace video {
     // get the most up-to-date list available monitors
     std::vector<std::string> display_names;
     int display_p = -1;
-    refresh_displays(encoder.platform_formats->dev_type, display_names, display_p);
+    bool following_configured_display = false;
+    bool waiting_for_configured_display = false;
+    refresh_displays(encoder.platform_formats->dev_type, display_names, display_p, following_configured_display, waiting_for_configured_display);
     auto disp = platf::display(encoder.platform_formats->dev_type, display_names[display_p], capture_ctxs.front().config);
     if (!disp) {
       return;
@@ -1779,11 +1898,26 @@ namespace video {
               disp.reset();
 
               // Refresh display names since a display removal might have caused the reinitialization
-              refresh_displays(encoder.platform_formats->dev_type, display_names, display_p);
+              const bool display_ready = refresh_displays(
+                encoder.platform_formats->dev_type,
+                display_names,
+                display_p,
+                following_configured_display,
+                waiting_for_configured_display
+              );
 
               // Process any pending display switch with the new list of displays
-              if (switch_display_event->peek()) {
-                display_p = std::clamp(*switch_display_event->pop(), 0, static_cast<int>(display_names.size()) - 1);
+              const bool switched = apply_display_switch(
+                switch_display_event,
+                display_names,
+                display_p,
+                following_configured_display,
+                waiting_for_configured_display
+              );
+
+              if (!display_ready && !switched) {
+                std::this_thread::sleep_for(200ms);
+                continue;
               }
 
               // reset_display() will sleep between retries
@@ -2686,7 +2820,9 @@ namespace video {
     std::vector<std::unique_ptr<sync_session_ctx_t>> &synced_session_ctxs,
     encode_session_ctx_queue_t &encode_session_ctx_queue,
     std::vector<std::string> &display_names,
-    int &display_p
+    int &display_p,
+    bool &following_configured_display,
+    bool &waiting_for_configured_display
   ) {
     const auto &encoder = *chosen_encoder;
 
@@ -2704,12 +2840,40 @@ namespace video {
     }
 
     while (encode_session_ctx_queue.running()) {
+      // Drain sessions that requested shutdown while waiting for a display to return
+      KITTY_WHILE_LOOP(auto pos = std::begin(synced_session_ctxs), pos != std::end(synced_session_ctxs), {
+        if ((*pos)->shutdown_event->peek()) {
+          (*pos)->join_event->raise(true);
+          pos = synced_session_ctxs.erase(pos);
+          continue;
+        }
+        ++pos;
+      })
+      if (synced_session_ctxs.empty()) {
+        return encode_e::ok;
+      }
+
       // Refresh display names since a display removal might have caused the reinitialization
-      refresh_displays(encoder.platform_formats->dev_type, display_names, display_p);
+      const bool display_ready = refresh_displays(
+        encoder.platform_formats->dev_type,
+        display_names,
+        display_p,
+        following_configured_display,
+        waiting_for_configured_display
+      );
 
       // Process any pending display switch with the new list of displays
-      if (switch_display_event->peek()) {
-        display_p = std::clamp(*switch_display_event->pop(), 0, static_cast<int>(display_names.size()) - 1);
+      const bool switched = apply_display_switch(
+        switch_display_event,
+        display_names,
+        display_p,
+        following_configured_display,
+        waiting_for_configured_display
+      );
+
+      if (!display_ready && !switched) {
+        std::this_thread::sleep_for(200ms);
+        continue;
       }
 
       // reset_display() will sleep between retries
@@ -2862,7 +3026,9 @@ namespace video {
 
     std::vector<std::string> display_names;
     int display_p = -1;
-    while (encode_run_sync(synced_session_ctxs, ctx, display_names, display_p) == encode_e::reinit) {}
+    bool following_configured_display = false;
+    bool waiting_for_configured_display = false;
+    while (encode_run_sync(synced_session_ctxs, ctx, display_names, display_p, following_configured_display, waiting_for_configured_display) == encode_e::reinit) {}
   }
 
   /**
