@@ -31,6 +31,7 @@ extern "C" {
 #include "network.h"
 #include "platform/common.h"
 #include "process.h"
+#include "split/endpoint.h"
 #include "stream.h"
 #include "sync.h"
 #include "system_tray.h"
@@ -1193,6 +1194,10 @@ namespace stream {
     server->map(packetTypes[IDX_REQUEST_IDR_FRAME], [&](session_t *session, const std::string_view &payload) {
       BOOST_LOG(debug) << "type [IDX_REQUEST_IDR_FRAME]"sv;
 
+      if (split::endpoint()) {
+        split::on_idr(session);
+        return;
+      }
       session->video.idr_events->raise(true);
     });
 
@@ -1206,6 +1211,10 @@ namespace stream {
         << "firstFrame [" << firstFrame << ']' << std::endl
         << "lastFrame [" << lastFrame << ']';
 
+      if (split::endpoint()) {
+        split::on_rfi(session, firstFrame, lastFrame);
+        return;
+      }
       session->video.invalidate_ref_frames_events->raise(std::make_pair(firstFrame, lastFrame));
     });
 
@@ -1232,7 +1241,11 @@ namespace stream {
         std::copy(payload.end() - 16, payload.end(), std::begin(iv));
       }
 
-      input::passthrough(session->input, std::move(plaintext));
+      if (split::endpoint()) {
+        split::on_input(session, std::move(plaintext));
+      } else {
+        input::passthrough(session->input, std::move(plaintext));
+      }
     });
 
     server->map(packetTypes[IDX_ENCRYPTED], [server](session_t *session, const std::string_view &payload) {
@@ -1295,7 +1308,11 @@ namespace stream {
       // IDX_INPUT_DATA callback will attempt to decrypt unencrypted data, therefore we need pass it directly
       if (type == packetTypes[IDX_INPUT_DATA]) {
         plaintext.erase(std::begin(plaintext), std::begin(plaintext) + 4);
-        input::passthrough(session->input, std::move(plaintext));
+        if (split::endpoint()) {
+          split::on_input(session, std::move(plaintext));
+        } else {
+          input::passthrough(session->input, std::move(plaintext));
+        }
       } else {
         server->call(type, session, next_payload, true);
       }
@@ -2146,6 +2163,16 @@ namespace stream {
     auto address = session->video.peer.address();
     session->video.qos = platf::enable_socket_qos(ref->video_sock.native_handle(), address, session->video.peer.port(), platf::qos_data_type_e::video, session->config.videoQosType != 0);
 
+    if (split::endpoint()) {
+      // The attached source captures; this thread only keeps the session routed to it.
+      split::session_started(session, session->mail, session->config, session->input_session_id, [session]() {
+        session::stop(*session);
+      });
+      session->shutdown_event->view();
+      split::session_ended(session);
+      return;
+    }
+
     BOOST_LOG(debug) << "Start capturing Video"sv;
     video::capture(session->mail, session->config.monitor, session);
   }
@@ -2172,6 +2199,12 @@ namespace stream {
     // Enable local prioritization and QoS tagging on audio traffic if requested by the client
     auto address = session->audio.peer.address();
     session->audio.qos = platf::enable_socket_qos(ref->audio_sock.native_handle(), address, session->audio.peer.port(), platf::qos_data_type_e::audio, session->config.audioQosType != 0);
+
+    if (split::endpoint()) {
+      // Audio packets arrive from the source link; nothing to do here but live as long as the session.
+      session->shutdown_event->view();
+      return;
+    }
 
     BOOST_LOG(debug) << "Start capturing Audio"sv;
     audio::capture(session->mail, session->config.audio, session);
@@ -2232,9 +2265,11 @@ namespace stream {
       session.audioThread.join();
       BOOST_LOG(debug) << "Waiting for control to end..."sv;
       session.controlEnd.view();
-      // Reset input on session stop to avoid stuck repeated keys
+      // Reset input on session stop to avoid stuck repeated keys (an endpoint's source does its own)
       BOOST_LOG(debug) << "Resetting Input..."sv;
-      input::reset(session.input);
+      if (!split::endpoint()) {
+        input::reset(session.input);
+      }
 
       // If this is the last session, invoke the platform callbacks
       if (--running_sessions == 0) {
@@ -2246,10 +2281,12 @@ namespace stream {
         } else {
           // We have no app running and also no clients anymore.
           revert_display_config = true;
-          input::terminate_gamepads();
+          if (!split::endpoint()) {
+            input::terminate_gamepads();
+          }
         }
 
-        if (revert_display_config) {
+        if (revert_display_config && !split::endpoint()) {
           display_device::revert_configuration();
         }
 
@@ -2263,7 +2300,9 @@ namespace stream {
      * @brief Start the audio, video, and control workers for a streaming session.
      */
     int start(session_t &session, const std::string &addr_string) {
-      session.input = input::alloc(session.mail, session.input_session_id);
+      if (!split::endpoint()) {
+        session.input = input::alloc(session.mail, session.input_session_id);
+      }
 
       session.broadcast_ref = broadcast.ref();
       if (!session.broadcast_ref) {

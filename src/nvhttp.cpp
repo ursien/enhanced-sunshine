@@ -34,6 +34,7 @@
 #include "platform/common.h"
 #include "process.h"
 #include "rtsp.h"
+#include "split/endpoint.h"
 #include "system_tray.h"
 #include "utility.h"
 #include "uuid.h"
@@ -1377,7 +1378,10 @@ namespace nvhttp {
     host_audio = util::from_view(get_arg(args, "localAudioPlayMode"));
     auto launch_session = make_launch_session(host_audio, args);
 
-    if (rtsp_stream::session_count() == 0) {
+    if (rtsp_stream::session_count() == 0 && split::endpoint()) {
+      // An endpoint has no display or encoder of its own: the attached source's HELLO already set the
+      // capabilities, and the source probes its own encoder when it starts.
+    } else if (rtsp_stream::session_count() == 0) {
       // The display should be restored in case something fails as there are no other sessions.
       revert_display_configuration = true;
 
@@ -1493,7 +1497,9 @@ namespace nvhttp {
     }
     const auto launch_session = make_launch_session(host_audio, args);
 
-    if (no_active_sessions) {
+    if (no_active_sessions && split::endpoint()) {
+      // As for launch: the source owns display and encoder.
+    } else if (no_active_sessions) {
       // We want to prepare display only if there are no active sessions at
       // the moment. This should be done before probing encoders as it could
       // change the active displays.
@@ -1790,8 +1796,11 @@ namespace nvhttp {
       resume(host_audio, resp, req);
     };
     https_server.resource["^/cancel$"]["GET"] = cancel;
-    https_server.resource["^/api/hydra/retarget$"]["POST"] = hydra_retarget;
-    https_server.resource["^/api/hydra/retarget/cross-adapter$"]["POST"] = hydra_retarget;
+    if (!split::endpoint()) {
+      // An endpoint captures nothing; its source is retargeted over the attach channel (RETARGET).
+      https_server.resource["^/api/hydra/retarget$"]["POST"] = hydra_retarget;
+      https_server.resource["^/api/hydra/retarget/cross-adapter$"]["POST"] = hydra_retarget;
+    }
 
     https_server.config.reuse_address = true;
     https_server.config.address = net::get_bind_address(address_family);

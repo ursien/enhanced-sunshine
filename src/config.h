@@ -393,6 +393,16 @@ namespace config {
     std::vector<std::string> csrf_allowed_origins;  ///< Additional origins allowed by CSRF validation.
   };
 
+  /**
+   * @brief Endpoint/source split settings (Hydra patch 0006).
+   */
+  struct split_t {
+    std::string role;  ///< `endpoint` runs the GameStream side only, `source` (from `--source`) the capture side; empty runs a whole worker.
+    std::string attach_pipe;  ///< Named pipe of the service's attach channel (endpoint).
+    std::string link;  ///< Named pipe of this source's link to its endpoint (source; from `--source <pipe>`).
+  };
+
+  extern split_t split;
   extern video_t video;
   extern audio_t audio;
   extern stream_t stream;

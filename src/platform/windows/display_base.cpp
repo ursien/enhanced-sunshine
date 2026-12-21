@@ -370,7 +370,14 @@ namespace platf::dxgi {
    * @return True when Desktop Duplication can capture the requested output, or during
    *         enumeration when an attached output transiently returns `E_ACCESSDENIED`.
    */
-  bool test_dxgi_duplication(adapter_t &adapter, output_t &output, bool enumeration_only) {
+  bool test_dxgi_duplication(
+    adapter_t &adapter,
+    output_t &output,
+    bool enumeration_only,
+    device_t *out_device = nullptr,
+    D3D_FEATURE_LEVEL *out_feature_level = nullptr,
+    device_ctx_t *out_device_ctx = nullptr
+  ) {
     D3D_FEATURE_LEVEL featureLevels[] {
       D3D_FEATURE_LEVEL_11_1,
       D3D_FEATURE_LEVEL_11_0,
@@ -382,6 +389,8 @@ namespace platf::dxgi {
     };
 
     device_t device;
+    D3D_FEATURE_LEVEL created_level = D3D_FEATURE_LEVEL_11_0;
+    device_ctx_t created_ctx;
     auto status = D3D11CreateDevice(
       adapter.get(),
       D3D_DRIVER_TYPE_UNKNOWN,
@@ -391,8 +400,8 @@ namespace platf::dxgi {
       sizeof(featureLevels) / sizeof(D3D_FEATURE_LEVEL),
       D3D11_SDK_VERSION,
       &device,
-      nullptr,
-      nullptr
+      out_feature_level ? &created_level : nullptr,
+      out_device_ctx ? &created_ctx : nullptr
     );
     if (FAILED(status)) {
       BOOST_LOG(error) << "Failed to create D3D11 device for DD test [0x"sv << util::hex(status).to_string_view() << ']';
@@ -421,6 +430,16 @@ namespace platf::dxgi {
       if (accept_duplication_test_status(status, enumeration_only)) {
         if (FAILED(status)) {
           BOOST_LOG(debug) << "DuplicateOutput() test returned E_ACCESSDENIED during enumeration; keeping output for capture retry"sv;
+        }
+        dup.reset();
+        if (out_device) {
+          *out_device = std::move(device);
+        }
+        if (out_feature_level) {
+          *out_feature_level = created_level;
+        }
+        if (out_device_ctx) {
+          *out_device_ctx = std::move(created_ctx);
         }
         return true;
       }
@@ -516,7 +535,7 @@ namespace platf::dxgi {
             continue;
           }
 
-          if (desc.AttachedToDesktop && test_dxgi_duplication(adapter_tmp, output_tmp, false)) {
+          if (desc.AttachedToDesktop && test_dxgi_duplication(adapter_tmp, output_tmp, false, std::addressof(device), &feature_level, std::addressof(device_ctx))) {
             output = std::move(output_tmp);
 
             offset_x = desc.DesktopCoordinates.left;
@@ -564,41 +583,43 @@ namespace platf::dxgi {
       return -1;
     }
 
-    D3D_FEATURE_LEVEL featureLevels[] {
-      D3D_FEATURE_LEVEL_11_1,
-      D3D_FEATURE_LEVEL_11_0,
-      D3D_FEATURE_LEVEL_10_1,
-      D3D_FEATURE_LEVEL_10_0,
-      D3D_FEATURE_LEVEL_9_3,
-      D3D_FEATURE_LEVEL_9_2,
-      D3D_FEATURE_LEVEL_9_1
-    };
+    if (!device || !device_ctx) {
+      D3D_FEATURE_LEVEL featureLevels[] {
+        D3D_FEATURE_LEVEL_11_1,
+        D3D_FEATURE_LEVEL_11_0,
+        D3D_FEATURE_LEVEL_10_1,
+        D3D_FEATURE_LEVEL_10_0,
+        D3D_FEATURE_LEVEL_9_3,
+        D3D_FEATURE_LEVEL_9_2,
+        D3D_FEATURE_LEVEL_9_1
+      };
 
-    status = adapter->QueryInterface(IID_IDXGIAdapter, (void **) &adapter_p);
-    if (FAILED(status)) {
-      BOOST_LOG(error) << "Failed to query IDXGIAdapter interface"sv;
-      return -1;
-    }
+      status = adapter->QueryInterface(IID_IDXGIAdapter, (void **) &adapter_p);
+      if (FAILED(status)) {
+        BOOST_LOG(error) << "Failed to query IDXGIAdapter interface"sv;
+        return -1;
+      }
 
-    status = D3D11CreateDevice(
-      adapter_p,
-      D3D_DRIVER_TYPE_UNKNOWN,
-      nullptr,
-      D3D11_CREATE_DEVICE_FLAGS,
-      featureLevels,
-      sizeof(featureLevels) / sizeof(D3D_FEATURE_LEVEL),
-      D3D11_SDK_VERSION,
-      &device,
-      &feature_level,
-      &device_ctx
-    );
+      status = D3D11CreateDevice(
+        adapter_p,
+        D3D_DRIVER_TYPE_UNKNOWN,
+        nullptr,
+        D3D11_CREATE_DEVICE_FLAGS,
+        featureLevels,
+        sizeof(featureLevels) / sizeof(D3D_FEATURE_LEVEL),
+        D3D11_SDK_VERSION,
+        &device,
+        &feature_level,
+        &device_ctx
+      );
 
-    adapter_p->Release();
+      adapter_p->Release();
 
-    if (FAILED(status)) {
-      BOOST_LOG(error) << "Failed to create D3D11 device [0x"sv << util::hex(status).to_string_view() << ']';
+      if (FAILED(status)) {
+        BOOST_LOG(error) << "Failed to create D3D11 device [0x"sv << util::hex(status).to_string_view() << ']';
 
-      return -1;
+        return -1;
+      }
     }
 
     DXGI_ADAPTER_DESC adapter_desc;
@@ -1115,8 +1136,13 @@ namespace platf {
           << "    Resolution        : "sv << width << 'x' << height << std::endl
           << std::endl;
 
-        // Don't include the display in the list if we can't actually capture it
-        if (desc.AttachedToDesktop && dxgi::test_dxgi_duplication(adapter, output, true)) {
+        // Don't include the display in the list if we can't actually capture it.
+        // For split::source (Hydra patch 0006), display_base_t::init() immediately validates
+        // Desktop Duplication on the single configured output and reuses the created D3D11
+        // device; probing every attached output here creates and discards throwaway D3D11
+        // devices (~0.6-1.2 s) right inside the swap gap.
+        const bool is_split_source = config::split.role == "source"sv;
+        if (desc.AttachedToDesktop && (is_split_source || dxgi::test_dxgi_duplication(adapter, output, true))) {
           display_names.emplace_back(std::move(device_name));
         }
       }

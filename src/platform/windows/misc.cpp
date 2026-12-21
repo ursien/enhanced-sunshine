@@ -45,6 +45,7 @@
 // local includes
 #include "misc.h"
 #include "nvprefs/nvprefs_interface.h"
+#include "src/config.h"
 #include "src/entry_handler.h"
 #include "src/globals.h"
 #include "src/logging.h"
@@ -1139,6 +1140,8 @@ namespace platf {
   }
 
   void streaming_will_start() {
+    const bool is_endpoint = config::split.role == "endpoint"sv;
+
     static std::once_flag load_wlanapi_once_flag;
     std::call_once(load_wlanapi_once_flag, []() {
       // wlanapi.dll is not installed by default on Windows Server, so we load it dynamically
@@ -1168,8 +1171,10 @@ namespace platf {
       }
     });
 
-    // Enable MMCSS scheduling for DWM
-    DwmEnableMMCSS(true);
+    // Enable MMCSS scheduling for DWM (Session-0 split endpoint has no DWM; source owns it)
+    if (!is_endpoint) {
+      DwmEnableMMCSS(true);
+    }
 
     // Reduce timer period to 0.5ms
     if (nt_set_timer_resolution_max()) {
@@ -1183,8 +1188,11 @@ namespace platf {
     // Promote ourselves to high priority class
     SetPriorityClass(GetCurrentProcess(), HIGH_PRIORITY_CLASS);
 
-    // Modify NVIDIA control panel settings again, in case they have been changed externally since sunshine launch
-    if (nvprefs_instance.load()) {
+    // Modify NVIDIA control panel settings again, in case they have been changed externally since sunshine launch.
+    // Split sources are launched on demand right before START and already ran nvprefs in main();
+    // skipping the redundant reload here avoids ~300 ms latency and undo-file contention on overlapping swaps.
+    const bool is_source = config::split.role == "source"sv;
+    if (!is_endpoint && !is_source && nvprefs_instance.load()) {
       if (!nvprefs_instance.owning_undo_file()) {
         nvprefs_instance.restore_from_and_delete_undo_file_if_exists();
       }
@@ -1223,7 +1231,9 @@ namespace platf {
         }
       }
     }
-    enable_mouse_keys();
+    if (!is_endpoint) {
+      enable_mouse_keys();
+    }
   }
 
   void enable_mouse_keys() {
@@ -1256,6 +1266,8 @@ namespace platf {
   }
 
   void streaming_will_stop() {
+    const bool is_endpoint = config::split.role == "endpoint"sv;
+
     // Demote ourselves back to normal priority class
     SetPriorityClass(GetCurrentProcess(), NORMAL_PRIORITY_CLASS);
 
@@ -1270,7 +1282,9 @@ namespace platf {
     }
 
     // Disable MMCSS scheduling for DWM
-    DwmEnableMMCSS(false);
+    if (!is_endpoint) {
+      DwmEnableMMCSS(false);
+    }
 
     // Closing our WLAN client handle will undo our optimizations
     if (wlan_handle != nullptr) {

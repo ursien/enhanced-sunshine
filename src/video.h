@@ -853,6 +853,12 @@ namespace video {
    */
   int probe_encoders();
 
+  /**
+   * @brief Invalidate any persisted split-source encoder probe cache for the active adapter and
+   *        force a full re-probe on the next `probe_encoders()` call.
+   */
+  void invalidate_encoder_probe_cache();
+
   // Several NTSC standard refresh rates are hardcoded here, because their
   // true rate requires a denominator of 1001. ffmpeg's av_d2q() would assume it could
   // reduce 29.97 to 2997/100 but this would be slightly wrong. We also include

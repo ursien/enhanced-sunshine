@@ -22,6 +22,7 @@
 
 // local includes
 #include "audio.h"
+#include "config.h"
 #include "platform/common.h"
 #include "rtsp.h"
 
@@ -771,29 +772,42 @@ namespace display_device {
     if (auto settings_manager {make_settings_manager(persistence_filepath, video_config)}) {
       DD_DATA.sm_instance = std::make_unique<RetryScheduler<SettingsManagerInterface>>(std::move(settings_manager));
 
-      const auto available_devices {DD_DATA.sm_instance->execute([](auto &settings_iface) {
-        return settings_iface.enumAvailableDevices();
-      })};
-      BOOST_LOG(info) << "Currently available display devices:\n"
-                      << toJson(available_devices);
+      // Split sources with display configuration disabled (Hydra patch 0006) only use
+      // settings_manager for map_output_name(); skip the startup CCD enumeration log and
+      // revert-scheduler pass (~550 ms per warm source spawn).
+      const bool skip_dd_startup_probe =
+        config::split.role == "source" &&
+        video_config.dd.configuration_option == config::video_t::dd_t::config_option_e::disabled;
+      if (!skip_dd_startup_probe) {
+        const auto available_devices {DD_DATA.sm_instance->execute([](auto &settings_iface) {
+          return settings_iface.enumAvailableDevices();
+        })};
+        BOOST_LOG(info) << "Currently available display devices:\n"
+                        << toJson(available_devices);
 
-      // In case we have failed to revert configuration before shutting down, we should
-      // do it now.
-      revert_configuration_unlocked(revert_option_e::try_indefinitely);
+        // In case we have failed to revert configuration before shutting down, we should
+        // do it now.
+        revert_configuration_unlocked(revert_option_e::try_indefinitely);
+      }
     }
 
     class deinit_t: public platf::deinit_t {
     public:
       ~deinit_t() override {
         std::lock_guard lock {DD_DATA.mutex};
-        try {
-          // This may throw if used incorrectly. At the moment this will not happen, however
-          // in case some unforeseen changes are made that could raise an exception,
-          // we definitely don't want this to happen in destructor. Especially in the
-          // deinit_t where the outcome does not really matter.
-          revert_configuration_unlocked(revert_option_e::try_once);
-        } catch (std::exception &err) {
-          BOOST_LOG(fatal) << err.what();
+        const bool skip_dd_revert =
+          config::split.role == "source" &&
+          config::video.dd.configuration_option == config::video_t::dd_t::config_option_e::disabled;
+        if (!skip_dd_revert) {
+          try {
+            // This may throw if used incorrectly. At the moment this will not happen, however
+            // in case some unforeseen changes are made that could raise an exception,
+            // we definitely don't want this to happen in destructor. Especially in the
+            // deinit_t where the outcome does not really matter.
+            revert_configuration_unlocked(revert_option_e::try_once);
+          } catch (std::exception &err) {
+            BOOST_LOG(fatal) << err.what();
+          }
         }
 
         DD_DATA.sm_instance = nullptr;

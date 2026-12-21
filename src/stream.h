@@ -22,6 +22,9 @@ namespace stream {
 
   struct session_t;
 
+  /// Apply one encoded-byte replacement (used by the broadcast thread, and by a source before relaying).
+  std::vector<uint8_t> replace(const std::string_view &original, const std::string_view &old, const std::string_view &_new);
+
   /**
    * @brief Stream configuration shared by capture and network senders.
    */

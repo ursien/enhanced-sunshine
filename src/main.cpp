@@ -40,6 +40,8 @@
 #include "main.h"
 #include "nvhttp.h"
 #include "process.h"
+#include "split/endpoint.h"
+#include "split/source.h"
 #include "system_tray.h"
 #include "upnp.h"
 #include "video.h"
@@ -175,6 +177,22 @@ void mainThreadLoop(const std::shared_ptr<safe::event_t<bool>> &shutdown_event) 
 }
 
 /**
+ * @brief Stop the task pool and restore the NVIDIA settings this process changed.
+ */
+static void finish_main() {
+  task_pool.stop();
+  task_pool.join();
+
+#ifdef _WIN32
+  // Restore global NVIDIA control panel settings
+  if (nvprefs_instance.owning_undo_file() && nvprefs_instance.load()) {
+    nvprefs_instance.restore_global_profile();
+    nvprefs_instance.unload();
+  }
+#endif
+}
+
+/**
  * @brief Run the main application or worker loop.
  *
  * @param argc The number of arguments.
@@ -271,6 +289,18 @@ int main(int argc, char *argv[]) {
   config::log_config_settings(config::modified_config_settings, false);
   config::modified_config_settings.clear();
 
+  // `--source <pipe>` (Hydra patch 0006): a source runs a worker's start-up, then serves its link to
+  // the endpoint instead of listening.
+  if (config::sunshine.cmd.name == "source"sv) {
+    if (config::sunshine.cmd.argc < 1) {
+      BOOST_LOG(fatal) << "--source needs the link's pipe name"sv;
+      return 2;
+    }
+    config::split.role = "source"s;
+    config::split.link = config::sunshine.cmd.argv[0];
+    config::sunshine.cmd.name.clear();
+  }
+
   if (!config::sunshine.cmd.name.empty()) {
     auto fn = cmd_to_func.find(config::sunshine.cmd.name);
     if (fn == std::end(cmd_to_func)) {
@@ -287,8 +317,11 @@ int main(int argc, char *argv[]) {
     return fn->second(argv[0], config::sunshine.cmd.argc, config::sunshine.cmd.argv);
   }
 
+  // An endpoint (Hydra patch 0006) runs in session 0 with no display, GPU work or input of its own:
+  // it skips the gamepad licence query, display_device, nvprefs, platform (DXGI/audio) start-up and the
+  // tray, and only connects its attach channel.
 #ifdef _WIN32
-  if (config::input.gamepad_driver != config::GAMEPAD_DRIVER_VIGEMBUS) {
+  if (config::input.gamepad_driver != config::GAMEPAD_DRIVER_VIGEMBUS && !split::endpoint()) {
     config::select_all_gamepad_drivers_if_licensed(lvh::get_license_status().license.licensed());
   }
 #endif
@@ -296,14 +329,22 @@ int main(int argc, char *argv[]) {
   // Adding guard here first as it also performs recovery after crash,
   // otherwise people could theoretically end up without display output.
   // It also should be destroyed before forced shutdown to expedite the cleanup.
-  auto display_device_deinit_guard = display_device::init(platf::appdata() / "display_device.state", config::video);
-  if (!display_device_deinit_guard) {
-    BOOST_LOG(error) << "Display device session failed to initialize"sv;
+  std::unique_ptr<platf::deinit_t> display_device_deinit_guard;
+  if (!split::endpoint()) {
+    display_device_deinit_guard = display_device::init(platf::appdata() / "display_device.state", config::video);
+    if (!display_device_deinit_guard) {
+      BOOST_LOG(error) << "Display device session failed to initialize"sv;
+    }
   }
 
 #ifdef _WIN32
-  // Modify relevant NVIDIA control panel settings if the system has corresponding gpu
-  if (nvprefs_instance.load()) {
+  // Modify relevant NVIDIA control panel settings if the system has corresponding gpu.
+  // Split endpoints (Session 0, no GPU) and split sources (ephemeral per-session capture workers
+  // that spawn on demand and overlap during make-before-break swaps) skip nvprefs: loading
+  // NvAPI_DRS on every warm source spawn costs 1.0-2.5 s, contends on the single machine-wide
+  // nvprefs_undo.json file during overlapping swaps, and restores global settings on exit out
+  // from under concurrent seats. Non-split Sunshine keeps upstream behavior unchanged.
+  if (!split::endpoint() && !split::source() && nvprefs_instance.load()) {
     // Restore global settings to the undo file left by improper termination of sunshine.exe
     nvprefs_instance.restore_from_and_delete_undo_file_if_exists();
     // Modify application settings for sunshine.exe
@@ -443,9 +484,12 @@ int main(int argc, char *argv[]) {
   // If any of the following fail, we log an error and continue event though sunshine will not function correctly.
   // This allows access to the UI to fix configuration problems or view the logs.
 
-  auto platf_deinit_guard = platf::init();
-  if (!platf_deinit_guard) {
-    BOOST_LOG(error) << "Platform failed to initialize"sv;
+  std::unique_ptr<platf::deinit_t> platf_deinit_guard;
+  if (!split::endpoint()) {
+    platf_deinit_guard = platf::init();
+    if (!platf_deinit_guard) {
+      BOOST_LOG(error) << "Platform failed to initialize"sv;
+    }
   }
 
   auto proc_deinit_guard = proc::init();
@@ -454,14 +498,36 @@ int main(int argc, char *argv[]) {
   }
 
   reed_solomon_init();
-  auto input_deinit_guard = input::init();
+  std::unique_ptr<platf::deinit_t> input_deinit_guard;
+  if (split::endpoint()) {
+    // No capture, encoder or input here. Listen only once a real source has reported what it can encode.
+    split::endpoint_init();
+    if (!split::wait_for_caps()) {
+      finish_main();
+      return lifetime::desired_exit_code;
+    }
+  } else {
+    input_deinit_guard = input::init();
 
-  if (config::input.controller && input::probe_gamepads()) {
-    BOOST_LOG(warning) << "No gamepad input is available"sv;
+    if (config::input.controller && input::probe_gamepads()) {
+      BOOST_LOG(warning) << "No gamepad input is available"sv;
+    }
+
+    if (video::probe_encoders()) {
+      BOOST_LOG(error) << "Video failed to find working encoder"sv;
+      if (split::source()) {
+        // A source that fails start-up exits without connecting (no working encoder to serve).
+        finish_main();
+        return 1;
+      }
+    }
   }
 
-  if (video::probe_encoders()) {
-    BOOST_LOG(error) << "Video failed to find working encoder"sv;
+  if (split::source()) {
+    // A source has no listeners: it serves the link the service gave it.
+    const auto exit_code = split::source_main();
+    finish_main();
+    return exit_code;
   }
 
   if (http::init()) {
@@ -493,6 +559,9 @@ int main(int argc, char *argv[]) {
   std::jthread httpThread {nvhttp::start};
   std::jthread configThread {confighttp::start};
   std::jthread rtspThread {rtsp_stream::start};
+  if (split::endpoint()) {
+    split::endpoint_listening();
+  }
 
 #ifdef _WIN32
   // If we're using the default port and GameStream is enabled, warn the user
@@ -502,7 +571,7 @@ int main(int argc, char *argv[]) {
   }
 #endif
 
-  if (tray_is_enabled && config::sunshine.system_tray) {
+  if (tray_is_enabled && config::sunshine.system_tray && !split::endpoint()) {
     BOOST_LOG(info) << "Starting system tray"sv;
 #ifdef _WIN32
     system_tray::prepare_tray_virtualhid_license();
@@ -524,16 +593,6 @@ int main(int argc, char *argv[]) {
   configThread.join();
   rtspThread.join();
 
-  task_pool.stop();
-  task_pool.join();
-
-#ifdef _WIN32
-  // Restore global NVIDIA control panel settings
-  if (nvprefs_instance.owning_undo_file() && nvprefs_instance.load()) {
-    nvprefs_instance.restore_global_profile();
-    nvprefs_instance.unload();
-  }
-#endif
-
+  finish_main();
   return lifetime::desired_exit_code;
 }

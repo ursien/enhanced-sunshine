@@ -448,7 +448,10 @@ TEST_F(ConfigConsistencyTest, AllConfigOptionsExistInAllFiles) {
 
   // Options that are internal/special and shouldn't be in UI/docs
   const std::set<std::string, std::less<>> internalOptions = {
-    "flags"  // Internal config flags, not user-configurable
+    "flags",  // Internal config flags, not user-configurable
+    // Hydra patch 0006: set only by the Hydra service that launches an endpoint, never by a user
+    "split_role",
+    "split_attach_pipe",
   };
 
   std::vector<std::string> missingFromFiles;
@@ -660,7 +663,10 @@ TEST_F(ConfigConsistencyTest, TestFrameworkDetectsMissingOptions) {
 
   // Options that are internal/special and shouldn't be in UI/docs
   std::set<std::string, std::less<>> internalOptions = {
-    "flags"  // Internal config flags, not user-configurable
+    "flags",  // Internal config flags, not user-configurable
+    // Hydra patch 0006: set only by the Hydra service that launches an endpoint, never by a user
+    "split_role",
+    "split_attach_pipe",
   };
 
   std::vector<std::string> missingFromFiles;

@@ -37,6 +37,8 @@ extern "C" {
 #include "logging.h"
 #include "nvenc/nvenc_encoder.h"
 #include "platform/common.h"
+#include "split/endpoint.h"
+#include "split/probe_cache.h"
 #include "sync.h"
 #include "video.h"
 
@@ -3948,6 +3950,24 @@ namespace video {
     return validate_encoder_impl(encoder, expect_failure, nullptr);
   }
 
+  void invalidate_encoder_probe_cache() {
+    force_encoder_reprobe.store(true, std::memory_order_release);
+    const std::uint64_t active_luid = chosen_encoder_adapter_luid.load(std::memory_order_acquire);
+    if (active_luid != 0) {
+      const auto path = split::probe_cache::cache_path_for(config::sunshine.log_file, active_luid);
+      split::probe_cache::invalidate(path);
+      BOOST_LOG(info) << "Invalidated encoder probe cache for adapter LUID 0x"sv << util::hex(active_luid).to_string_view();
+    }
+    const auto target = current_display_target();
+    const auto mapped_output = display_device::map_output_name(target.output_name);
+    if (const auto id = split::probe_cache::query_adapter_identity(target.adapter_name, mapped_output);
+        id && id->luid != 0 && id->luid != active_luid) {
+      const auto path = split::probe_cache::cache_path_for(config::sunshine.log_file, id->luid);
+      split::probe_cache::invalidate(path);
+      BOOST_LOG(info) << "Invalidated encoder probe cache for target adapter LUID 0x"sv << util::hex(id->luid).to_string_view();
+    }
+  }
+
   int probe_encoders() {
     if (!allow_encoder_probing()) {
       // Error already logged
@@ -3960,6 +3980,73 @@ namespace video {
     const bool reprobe_requested = force_encoder_reprobe.exchange(false, std::memory_order_acq_rel);
     if (chosen_encoder && !(chosen_encoder->flags & ALWAYS_REPROBE) && !reprobe_requested && !platf::needs_encoder_reenumeration()) {
       return 0;
+    }
+
+    // OWE-678 (h7 r4): for split::source launches, look up an adapter-keyed encoder probe cache
+    // before running the 10-entry trial matrix. Any hardware/driver/config/build change or
+    // explicit `force_encoder_reprobe` bypasses the cache and runs a full probe.
+    const bool use_probe_cache = split::source();
+    std::optional<split::probe_cache::adapter_identity_t> cache_adapter;
+    std::optional<split::probe_cache::cache_key_t> cache_key;
+    std::filesystem::path cache_path;
+    if (use_probe_cache) {
+      const auto target = current_display_target();
+      const auto mapped_output = display_device::map_output_name(target.output_name);
+      cache_adapter = split::probe_cache::query_adapter_identity(target.adapter_name, mapped_output);
+      if (cache_adapter && cache_adapter->luid != 0) {
+        cache_key = split::probe_cache::make_key(*cache_adapter);
+        cache_path = split::probe_cache::cache_path_for(config::sunshine.log_file, cache_adapter->luid);
+      }
+    }
+
+    auto decode_caps = [](std::uint32_t mask) {
+      std::bitset<encoder_t::MAX_FLAGS> bits;
+      for (int i = 0; i < encoder_t::MAX_FLAGS; ++i) {
+        if ((mask & (1u << i)) != 0) {
+          bits.set(i);
+        }
+      }
+      return bits;
+    };
+
+    if (use_probe_cache && !reprobe_requested && cache_key && !cache_path.empty()) {
+      if (const auto cached = split::probe_cache::load(cache_path, *cache_key)) {
+        encoder_t *matched = nullptr;
+        for (auto *enc : encoders) {
+          if (enc->name == cached->chosen_encoder_name && !(enc->flags & ALWAYS_REPROBE)) {
+            matched = enc;
+            break;
+          }
+        }
+        const bool flags_valid =
+          matched != nullptr &&
+          (cached->h264_flags & (1u << encoder_t::PASSED)) != 0 &&
+          cached->active_hevc_mode >= 0 && cached->active_hevc_mode <= 5 &&
+          cached->active_av1_mode >= 0 && cached->active_av1_mode <= 5 &&
+          cached->ref_frames_invalidation == static_cast<bool>(matched->flags & REF_FRAMES_INVALIDATION);
+        if (flags_valid) {
+          matched->h264.capabilities = decode_caps(cached->h264_flags);
+          matched->hevc.capabilities = decode_caps(cached->hevc_flags);
+          matched->av1.capabilities = decode_caps(cached->av1_flags);
+          chosen_encoder = matched;
+          chosen_encoder_adapter_luid.store(cached->key.adapter_luid, std::memory_order_release);
+          {
+            std::lock_guard lock {live_encoder_caps_mutex};
+            live_encoder_caps_cache.clear();
+          }
+          active_hevc_mode = cached->active_hevc_mode;
+          active_av1_mode = cached->active_av1_mode;
+          last_encoder_probe_supported_ref_frames_invalidation = cached->ref_frames_invalidation;
+          last_encoder_probe_supported_yuv444_for_codec[0] = matched->h264[encoder_t::PASSED] && matched->h264[encoder_t::YUV444];
+          last_encoder_probe_supported_yuv444_for_codec[1] = matched->hevc[encoder_t::PASSED] && matched->hevc[encoder_t::YUV444];
+          last_encoder_probe_supported_yuv444_for_codec[2] = matched->av1[encoder_t::PASSED] && matched->av1[encoder_t::YUV444];
+          (void) platf::needs_encoder_reenumeration();
+          BOOST_LOG(info) << "Restored cached encoder ["sv << matched->name
+                          << "] for adapter LUID 0x"sv << util::hex(cached->key.adapter_luid).to_string_view()
+                          << " (hevc_mode="sv << active_hevc_mode << ", av1_mode="sv << active_av1_mode << ')';
+          return 0;
+        }
+      }
     }
 
     // Restart encoder selection
@@ -4110,6 +4197,9 @@ namespace video {
     }
 
     if (chosen_encoder == nullptr) {
+      if (use_probe_cache && !cache_path.empty()) {
+        split::probe_cache::invalidate(cache_path);
+      }
       const auto target = current_display_target();
       const auto output_name {display_device::map_output_name(target.output_name)};
       BOOST_LOG(fatal) << "Unable to find display or encoder during startup."sv;
@@ -4196,6 +4286,24 @@ namespace video {
         }
       }
       BOOST_LOG(debug) << "ENCODER STATUS ACTIVE_AV1_MODE: "sv << active_av1_mode;
+    }
+
+    if (use_probe_cache && cache_key && !cache_path.empty() && !(encoder.flags & ALWAYS_REPROBE) &&
+        probed_adapter_luid != 0 && probed_adapter_luid == cache_key->adapter_luid) {
+      split::probe_cache::cache_entry_t entry;
+      entry.schema_version = split::probe_cache::SCHEMA_VERSION;
+      entry.key = *cache_key;
+      entry.chosen_encoder_name = std::string {encoder.name};
+      entry.h264_flags = static_cast<std::uint32_t>(encoder.h264.capabilities.to_ulong());
+      entry.hevc_flags = static_cast<std::uint32_t>(encoder.hevc.capabilities.to_ulong());
+      entry.av1_flags = static_cast<std::uint32_t>(encoder.av1.capabilities.to_ulong());
+      entry.active_hevc_mode = active_hevc_mode;
+      entry.active_av1_mode = active_av1_mode;
+      entry.ref_frames_invalidation = last_encoder_probe_supported_ref_frames_invalidation;
+      if (split::probe_cache::save(cache_path, entry)) {
+        BOOST_LOG(info) << "Saved encoder probe cache ["sv << encoder.name
+                        << "] for adapter LUID 0x"sv << util::hex(probed_adapter_luid).to_string_view();
+      }
     }
 
     return 0;
