@@ -1,0 +1,736 @@
+From 8a5de2e7aee6a3efe0d5e64a6e3acf8fc9e3aa33 Mon Sep 17 00:00:00 2001
+From: Hydra Engineering <engineering@hydramultiseat.com>
+Date: Tue, 8 Dec 2026 03:10:37 +0100
+Subject: [PATCH] fix(video): re-resolve output_name on re-init and keep
+ access-denied outputs enumerated
+
+Backport of minimal upstream-compatible continuous-streaming display
+recovery patch (rev h2) to Sunshine v2026.914.233613 (63d35f70).
+
+1. Track whether capture is following the configured output_name. On
+   re-init, re-resolve display_device::map_output_name(output_name)
+   after enumerating displays so GDI renumbering (and name reuse by
+   another monitor) is followed by device identity.
+2. When the configured display is temporarily absent, keep the stream
+   session alive and retry instead of falling back to index 0, while
+   still honoring explicit hotkey display switches and session shutdown
+   (including on the synchronous capture path).
+3. Preserve stock index-0 fallback when output_name is unconfigured (or
+   unresolvable) or after an explicit hotkey switch away, while staying
+   on the active display as long as it remains enumerated.
+4. During Windows DXGI display enumeration (enumeration_only == true),
+   keep attached outputs whose DuplicateOutput() test transiently
+   returns E_ACCESSDENIED (e.g. during a mode switch or secure-desktop
+   transition) instead of dropping them from display_names. Actual
+   capture open (enumeration_only == false) still requires
+   DuplicateOutput() to succeed, so the existing capture re-init loop
+   retries the intended display without switching monitors.
+---
+ src/platform/windows/display.h        |  16 ++
+ src/platform/windows/display_base.cpp |  24 +--
+ src/video.cpp                         | 250 +++++++++++++++++++++-----
+ src/video.h                           |  31 ++++
+ tests/unit/test_video.cpp             | 237 ++++++++++++++++++++++++
+ 5 files changed, 506 insertions(+), 52 deletions(-)
+
+diff --git a/src/platform/windows/display.h b/src/platform/windows/display.h
+index 514cb310..ed2fd74e 100644
+--- a/src/platform/windows/display.h
++++ b/src/platform/windows/display.h
+@@ -820,4 +820,20 @@ namespace platf::dxgi {
+      */
+     capture_e release_snapshot() override;
+   };
++
++  /**
++   * @brief Decide whether a DuplicateOutput() test result should include the output.
++   *
++   * During display enumeration (`enumeration_only == true`), `E_ACCESSDENIED` indicates
++   * the attached output is present on the desktop but temporarily refuses duplication
++   * (for example during a mode switch or secure-desktop transition). Keeping it in the
++   * enumerated list prevents capture re-init from falling back to another monitor while
++   * the existing capture loop retries until duplication succeeds. Actual capture open
++   * (`enumeration_only == false`) still requires `DuplicateOutput()` to succeed.
++   *
++   * @param status HRESULT returned by `IDXGIOutput1::DuplicateOutput()`.
++   * @param enumeration_only Whether the test is occurring for display enumeration only.
++   * @return `true` when the output should be accepted for this test mode.
++   */
++  bool accept_duplication_test_status(HRESULT status, bool enumeration_only);
+ }  // namespace platf::dxgi
+diff --git a/src/platform/windows/display_base.cpp b/src/platform/windows/display_base.cpp
+index 151b8a68..df6c0a8e 100644
+--- a/src/platform/windows/display_base.cpp
++++ b/src/platform/windows/display_base.cpp
+@@ -354,14 +354,21 @@ namespace platf::dxgi {
+     return capture_e::ok;
+   }
+ 
++  bool accept_duplication_test_status(HRESULT status, bool enumeration_only) {
++    return SUCCEEDED(status) || (enumeration_only && status == E_ACCESSDENIED);
++  }
++
+   /**
+    * @brief Tests to determine if the Desktop Duplication API can capture the given output.
+-   * @details When testing for enumeration only, we avoid resyncing the thread desktop.
++   * @details When testing for enumeration only, we avoid resyncing the thread desktop and
++   *          keep attached outputs that transiently return `E_ACCESSDENIED` so capture
++   *          re-init retries them instead of falling back to another display.
+    * @param adapter The DXGI adapter to use for capture.
+    * @param output The DXGI output to capture.
+    * @param enumeration_only Specifies whether this test is occurring for display enumeration.
+    *
+-   * @return True when Desktop Duplication can capture the requested output.
++   * @return True when Desktop Duplication can capture the requested output, or during
++   *         enumeration when an attached output transiently returns `E_ACCESSDENIED`.
+    */
+   bool test_dxgi_duplication(adapter_t &adapter, output_t &output, bool enumeration_only) {
+     D3D_FEATURE_LEVEL featureLevels[] {
+@@ -411,17 +418,14 @@ namespace platf::dxgi {
+       }
+ 
+       status = output1->DuplicateOutput((IUnknown *) device.get(), &dup);
+-      if (SUCCEEDED(status)) {
++      if (accept_duplication_test_status(status, enumeration_only)) {
++        if (FAILED(status)) {
++          BOOST_LOG(debug) << "DuplicateOutput() test returned E_ACCESSDENIED during enumeration; keeping output for capture retry"sv;
++        }
+         return true;
+       }
+ 
+-      // If we're not resyncing the thread desktop and we don't have permission to
+-      // capture the current desktop, just bail immediately. Retrying won't help.
+-      if (enumeration_only && status == E_ACCESSDENIED) {
+-        break;
+-      } else {
+-        std::this_thread::sleep_for(200ms);
+-      }
++      std::this_thread::sleep_for(200ms);
+     }
+ 
+     BOOST_LOG(error) << "DuplicateOutput() test failed [0x"sv << util::hex(status).to_string_view() << ']';
+diff --git a/src/video.cpp b/src/video.cpp
+index 843a19a0..3257a358 100644
+--- a/src/video.cpp
++++ b/src/video.cpp
+@@ -1495,58 +1495,175 @@ namespace video {
+     }
+   }
+ 
+-  /**
+-   * @brief Update the list of display names before or during a stream.
+-   * @details This will attempt to keep `current_display_index` pointing at the same display.
+-   * @param dev_type The encoder device type used for display lookup.
+-   * @param display_names The list of display names to repopulate.
+-   * @param current_display_index The current display index or -1 if not yet known.
+-   */
+-  void refresh_displays(platf::mem_type_e dev_type, std::vector<std::string> &display_names, int &current_display_index) {
+-    // It is possible that the output name may be empty even if it wasn't before (device disconnected) or vice-versa
+-    const auto output_name {display_device::map_output_name(config::video.output_name)};
++  namespace {
++    /**
++     * @brief Find a non-empty display name in the enumerated display list.
++     *
++     * @param display_names Available capture display names.
++     * @param target Display name to match.
++     * @return Zero-based index into `display_names`, or `std::nullopt` when absent or empty.
++     */
++    std::optional<int> find_display_index(const std::vector<std::string> &display_names, const std::string_view target) {
++      if (target.empty()) {
++        return std::nullopt;
++      }
++
++      for (int x = 0; std::cmp_less(x, display_names.size()); ++x) {
++        if (display_names[x] == target) {
++          return x;
++        }
++      }
++
++      return std::nullopt;
++    }
++
++    /**
++     * @brief Apply any pending explicit display switch and update configured-output tracking.
++     *
++     * @param switch_display_event Shared monitor-switch event.
++     * @param display_names Available capture display names.
++     * @param current_display_index Active display index updated when a switch is applied.
++     * @param following_configured Updated to reflect whether the newly selected display is the configured output.
++     * @param waiting_for_configured Cleared when an explicit switch selects an available display.
++     * @return `true` when a new display switch was applied.
++     */
++    bool apply_display_switch(
++      const safe::mail_raw_t::event_t<int> &switch_display_event,
++      const std::vector<std::string> &display_names,
++      int &current_display_index,
++      bool &following_configured,
++      bool &waiting_for_configured
++    ) {
++      if (!switch_display_event->peek() || display_names.empty()) {
++        return false;
++      }
++
++      current_display_index = std::clamp(*switch_display_event->pop(), 0, static_cast<int>(display_names.size()) - 1);
++      const auto output_name {display_device::map_output_name(config::video.output_name)};
++      following_configured = !output_name.empty() && display_names[current_display_index] == output_name;
++      waiting_for_configured = false;
++      return true;
++    }
++  }  // namespace
++
++  bool refresh_displays_with_callbacks(
++    std::vector<std::string> &display_names,
++    int &current_display_index,
++    bool &following_configured,
++    bool &waiting_for_configured,
++    const std::string_view configured_output_name,
++    const std::function<std::vector<std::string>()> &enum_displays,
++    const std::function<std::string()> &map_configured_output
++  ) {
+     std::string current_display_name;
+ 
+     // If we have a current display index, let's start with that
+-    if (current_display_index >= 0 && current_display_index < display_names.size()) {
++    if (current_display_index >= 0 && std::cmp_less(current_display_index, display_names.size())) {
+       current_display_name = display_names.at(current_display_index);
+     }
+ 
+-    // Refresh the display names
++    // Refresh the display names before resolving the configured output against the new topology
+     auto old_display_names = std::move(display_names);
+-    display_names = platf::display_names(dev_type);
++    display_names = enum_displays();
++    // It is possible that the output name may be empty even if it wasn't before (device disconnected) or vice-versa
++    const auto output_name {map_configured_output()};
+ 
+-    // If we now have no displays, let's put the old display array back and fail
++    // If we now have no displays, let's put the old display array back and retry
+     if (display_names.empty() && !old_display_names.empty()) {
+-      BOOST_LOG(error) << "No displays were found after reenumeration!"sv;
++      if (!waiting_for_configured) {
++        BOOST_LOG(error) << "No displays were found after reenumeration!"sv;
++      }
+       display_names = std::move(old_display_names);
+-      return;
+-    } else if (display_names.empty()) {
++      return !following_configured;
++    }
++    if (display_names.empty()) {
+       display_names.emplace_back(output_name);
++      current_display_index = 0;
++      following_configured = !output_name.empty();
++      waiting_for_configured = false;
++      return true;
+     }
+ 
+-    // We now have a new display name list, so reset the index back to 0
+-    current_display_index = 0;
++    // Initial selection before any display has been captured
++    if (current_display_name.empty() && !following_configured) {
++      if (const auto idx = find_display_index(display_names, output_name); idx.has_value()) {
++        current_display_index = *idx;
++        following_configured = true;
++      } else {
++        current_display_index = 0;
++        following_configured = false;
++      }
++      waiting_for_configured = false;
++      return true;
++    }
+ 
+-    // If we had a name previously, let's try to find it in the new list
+-    if (!current_display_name.empty()) {
+-      for (int x = 0; x < display_names.size(); ++x) {
+-        if (display_names[x] == current_display_name) {
+-          current_display_index = x;
+-          return;
++    // Re-resolve the configured display on every re-init and wait while it is temporarily absent
++    // instead of silently falling back to index 0 (which may be another display).
++    if (following_configured) {
++      if (const auto idx = find_display_index(display_names, output_name); idx.has_value()) {
++        if (waiting_for_configured) {
++          BOOST_LOG(info) << "Configured display ["sv << configured_output_name << "] is available again as ["sv << output_name << ']';
++        } else if (!current_display_name.empty() && output_name != current_display_name) {
++          BOOST_LOG(info) << "Configured display ["sv << configured_output_name << "] moved from ["sv << current_display_name << "] to ["sv << output_name << ']';
+         }
++        current_display_index = *idx;
++        waiting_for_configured = false;
++        return true;
+       }
+ 
+-      // The old display was removed, so we'll start back at the first display again
+-      BOOST_LOG(warning) << "Previous active display ["sv << current_display_name << "] is no longer present"sv;
+-    } else {
+-      for (int x = 0; x < display_names.size(); ++x) {
+-        if (display_names[x] == output_name) {
+-          current_display_index = x;
+-          return;
+-        }
++      if (!waiting_for_configured) {
++        BOOST_LOG(warning) << "Configured display ["sv << configured_output_name << "] (previous active display ["sv << current_display_name << "]) is temporarily unavailable; waiting for it to return"sv;
++        waiting_for_configured = true;
+       }
++      current_display_index = -1;
++      return false;
+     }
++
++    // We now have a new display name list, so reset the index back to 0
++    current_display_index = 0;
++
++    // If we had a name previously, let's try to find it in the new list
++    if (const auto idx = find_display_index(display_names, current_display_name); idx.has_value()) {
++      current_display_index = *idx;
++      return true;
++    }
++
++    // The old display was removed, so we'll start back at the first display again
++    BOOST_LOG(warning) << "Previous active display ["sv << current_display_name << "] is no longer present"sv;
++    return true;
++  }
++
++  /**
++   * @brief Update the list of display names before or during a stream.
++   * @details This will attempt to keep `current_display_index` pointing at the same display, or
++   *          wait for a temporarily unavailable configured `output_name`.
++   * @param dev_type The encoder device type used for display lookup.
++   * @param display_names The list of display names to repopulate.
++   * @param current_display_index The current display index or -1 if not yet known.
++   * @param following_configured Tracks whether capture is following the configured `output_name`.
++   * @param waiting_for_configured Tracks whether capture is waiting for the configured display to return.
++   * @return `true` when `display_names[current_display_index]` is ready to open; `false` to wait and retry.
++   */
++  bool refresh_displays(
++    platf::mem_type_e dev_type,
++    std::vector<std::string> &display_names,
++    int &current_display_index,
++    bool &following_configured,
++    bool &waiting_for_configured
++  ) {
++    return refresh_displays_with_callbacks(
++      display_names,
++      current_display_index,
++      following_configured,
++      waiting_for_configured,
++      config::video.output_name,
++      [dev_type]() {
++        return platf::display_names(dev_type);
++      },
++      []() {
++        return display_device::map_output_name(config::video.output_name);
++      }
++    );
+   }
+ 
+   /**
+@@ -1590,7 +1707,9 @@ namespace video {
+     // get the most up-to-date list available monitors
+     std::vector<std::string> display_names;
+     int display_p = -1;
+-    refresh_displays(encoder.platform_formats->dev_type, display_names, display_p);
++    bool following_configured_display = false;
++    bool waiting_for_configured_display = false;
++    refresh_displays(encoder.platform_formats->dev_type, display_names, display_p, following_configured_display, waiting_for_configured_display);
+     auto disp = platf::display(encoder.platform_formats->dev_type, display_names[display_p], capture_ctxs.front().config);
+     if (!disp) {
+       return;
+@@ -1779,11 +1898,26 @@ namespace video {
+               disp.reset();
+ 
+               // Refresh display names since a display removal might have caused the reinitialization
+-              refresh_displays(encoder.platform_formats->dev_type, display_names, display_p);
++              const bool display_ready = refresh_displays(
++                encoder.platform_formats->dev_type,
++                display_names,
++                display_p,
++                following_configured_display,
++                waiting_for_configured_display
++              );
+ 
+               // Process any pending display switch with the new list of displays
+-              if (switch_display_event->peek()) {
+-                display_p = std::clamp(*switch_display_event->pop(), 0, static_cast<int>(display_names.size()) - 1);
++              const bool switched = apply_display_switch(
++                switch_display_event,
++                display_names,
++                display_p,
++                following_configured_display,
++                waiting_for_configured_display
++              );
++
++              if (!display_ready && !switched) {
++                std::this_thread::sleep_for(200ms);
++                continue;
+               }
+ 
+               // reset_display() will sleep between retries
+@@ -2686,7 +2820,9 @@ namespace video {
+     std::vector<std::unique_ptr<sync_session_ctx_t>> &synced_session_ctxs,
+     encode_session_ctx_queue_t &encode_session_ctx_queue,
+     std::vector<std::string> &display_names,
+-    int &display_p
++    int &display_p,
++    bool &following_configured_display,
++    bool &waiting_for_configured_display
+   ) {
+     const auto &encoder = *chosen_encoder;
+ 
+@@ -2704,12 +2840,40 @@ namespace video {
+     }
+ 
+     while (encode_session_ctx_queue.running()) {
++      // Drain sessions that requested shutdown while waiting for a display to return
++      KITTY_WHILE_LOOP(auto pos = std::begin(synced_session_ctxs), pos != std::end(synced_session_ctxs), {
++        if ((*pos)->shutdown_event->peek()) {
++          (*pos)->join_event->raise(true);
++          pos = synced_session_ctxs.erase(pos);
++          continue;
++        }
++        ++pos;
++      })
++      if (synced_session_ctxs.empty()) {
++        return encode_e::ok;
++      }
++
+       // Refresh display names since a display removal might have caused the reinitialization
+-      refresh_displays(encoder.platform_formats->dev_type, display_names, display_p);
++      const bool display_ready = refresh_displays(
++        encoder.platform_formats->dev_type,
++        display_names,
++        display_p,
++        following_configured_display,
++        waiting_for_configured_display
++      );
+ 
+       // Process any pending display switch with the new list of displays
+-      if (switch_display_event->peek()) {
+-        display_p = std::clamp(*switch_display_event->pop(), 0, static_cast<int>(display_names.size()) - 1);
++      const bool switched = apply_display_switch(
++        switch_display_event,
++        display_names,
++        display_p,
++        following_configured_display,
++        waiting_for_configured_display
++      );
++
++      if (!display_ready && !switched) {
++        std::this_thread::sleep_for(200ms);
++        continue;
+       }
+ 
+       // reset_display() will sleep between retries
+@@ -2862,7 +3026,9 @@ namespace video {
+ 
+     std::vector<std::string> display_names;
+     int display_p = -1;
+-    while (encode_run_sync(synced_session_ctxs, ctx, display_names, display_p) == encode_e::reinit) {}
++    bool following_configured_display = false;
++    bool waiting_for_configured_display = false;
++    while (encode_run_sync(synced_session_ctxs, ctx, display_names, display_p, following_configured_display, waiting_for_configured_display) == encode_e::reinit) {}
+   }
+ 
+   /**
+diff --git a/src/video.h b/src/video.h
+index 63f3cf55..c695abb6 100644
+--- a/src/video.h
++++ b/src/video.h
+@@ -6,7 +6,11 @@
+ 
+ // standard includes
+ #include <chrono>
++#include <functional>
++#include <optional>
++#include <string>
+ #include <string_view>
++#include <vector>
+ 
+ // local includes
+ #include "input.h"
+@@ -64,6 +68,33 @@ namespace video {
+    */
+   int select_h264_profile(std::string_view encoder_name, const config_t &config, int amd_coder);
+ 
++  /**
++   * @brief Refresh display names and select the next display index to capture.
++   *
++   * When capture is following the configured `output_name`, re-resolves it against the refreshed
++   * display list so GDI/display renumbering is followed, and returns `false` while the configured
++   * display is temporarily absent instead of silently falling back to index `0`. When no configured
++   * output is being followed, preserves the stock fallback to index `0`.
++   *
++   * @param display_names Current display list, updated with the refreshed list.
++   * @param current_display_index Selected display index, or `-1` before initial selection or while waiting.
++   * @param following_configured Tracks whether capture is currently following the configured `output_name`.
++   * @param waiting_for_configured Tracks whether capture is already waiting for the configured display to return.
++   * @param configured_output_name Raw configured `output_name` value, used for logging.
++   * @param enum_displays Callback returning the currently enumerated display names.
++   * @param map_configured_output Callback mapping the configured `output_name` to a display name.
++   * @return `true` when `display_names[current_display_index]` is ready to open; `false` to wait and retry.
++   */
++  bool refresh_displays_with_callbacks(
++    std::vector<std::string> &display_names,
++    int &current_display_index,
++    bool &following_configured,
++    bool &waiting_for_configured,
++    std::string_view configured_output_name,
++    const std::function<std::vector<std::string>()> &enum_displays,
++    const std::function<std::string()> &map_configured_output
++  );
++
+   /**
+    * @brief Map an FFmpeg hardware device type to Sunshine's memory type.
+    *
+diff --git a/tests/unit/test_video.cpp b/tests/unit/test_video.cpp
+index a7f04260..85a251eb 100644
+--- a/tests/unit/test_video.cpp
++++ b/tests/unit/test_video.cpp
+@@ -24,6 +24,16 @@ extern "C" {
+ #include <src/config.h>
+ #include <src/video.h>
+ 
++#ifdef _WIN32
++  // platform includes
++  #include <dxgi.h>
++  #include <winerror.h>
++
++namespace platf::dxgi {
++  bool accept_duplication_test_status(HRESULT status, bool enumeration_only);
++}  // namespace platf::dxgi
++#endif
++
+ using namespace std::literals;
+ 
+ struct EncoderTest: PlatformTestSuite, testing::WithParamInterface<video::encoder_t *> {
+@@ -409,3 +419,230 @@ TEST(SoftwareEncoderConversion, Bgr0AndNv12) {
+   fallback_nv12_img.row_pitch = w;
+   EXPECT_EQ(device.convert(fallback_nv12_img), 0);
+ }
++
++TEST(VideoRefreshDisplaysTest, FollowsConfiguredDisplayAcrossGdiRenameAndReuse) {
++  std::vector<std::string> displays;
++  int index = -1;
++  bool following = false;
++  bool waiting = false;
++
++  ASSERT_TRUE(video::refresh_displays_with_callbacks(
++    displays,
++    index,
++    following,
++    waiting,
++    "{vdd-guid}",
++    []() {
++      return std::vector<std::string> {R"(\\.\DISPLAY3)", R"(\\.\DISPLAY10)"};
++    },
++    []() {
++      return std::string {R"(\\.\DISPLAY10)"};
++    }
++  ));
++  EXPECT_EQ(index, 1);
++  EXPECT_TRUE(following);
++  EXPECT_FALSE(waiting);
++
++  // Even when another display inherits the old GDI name, follow the remapped output_name.
++  ASSERT_TRUE(video::refresh_displays_with_callbacks(
++    displays,
++    index,
++    following,
++    waiting,
++    "{vdd-guid}",
++    []() {
++      return std::vector<std::string> {R"(\\.\DISPLAY3)", R"(\\.\DISPLAY10)", R"(\\.\DISPLAY13)"};
++    },
++    []() {
++      return std::string {R"(\\.\DISPLAY13)"};
++    }
++  ));
++  EXPECT_EQ(index, 2);
++  EXPECT_EQ(displays[index], R"(\\.\DISPLAY13)");
++  EXPECT_TRUE(following);
++  EXPECT_FALSE(waiting);
++}
++
++TEST(VideoRefreshDisplaysTest, WaitsWithoutIndexZeroFallbackWhenConfiguredDisplayUnavailable) {
++  std::vector<std::string> displays;
++  int index = -1;
++  bool following = false;
++  bool waiting = false;
++
++  ASSERT_TRUE(video::refresh_displays_with_callbacks(
++    displays,
++    index,
++    following,
++    waiting,
++    "{vdd-guid}",
++    []() {
++      return std::vector<std::string> {R"(\\.\DISPLAY3)", R"(\\.\DISPLAY10)"};
++    },
++    []() {
++      return std::string {R"(\\.\DISPLAY10)"};
++    }
++  ));
++  EXPECT_EQ(index, 1);
++  EXPECT_TRUE(following);
++
++  // Target disappears while other displays stay active: wait rather than jumping to index 0.
++  EXPECT_FALSE(video::refresh_displays_with_callbacks(
++    displays,
++    index,
++    following,
++    waiting,
++    "{vdd-guid}",
++    []() {
++      return std::vector<std::string> {R"(\\.\DISPLAY3)", R"(\\.\DISPLAY2)"};
++    },
++    []() {
++      return std::string {};
++    }
++  ));
++  EXPECT_EQ(index, -1);
++  EXPECT_TRUE(following);
++  EXPECT_TRUE(waiting);
++
++  // Transient total enumeration loss while waiting stays in wait state safely.
++  EXPECT_FALSE(video::refresh_displays_with_callbacks(
++    displays,
++    index,
++    following,
++    waiting,
++    "{vdd-guid}",
++    []() {
++      return std::vector<std::string> {};
++    },
++    []() {
++      return std::string {};
++    }
++  ));
++  EXPECT_EQ(index, -1);
++  EXPECT_TRUE(following);
++  EXPECT_TRUE(waiting);
++
++  // Target returns under a new GDI name: resume on it automatically.
++  ASSERT_TRUE(video::refresh_displays_with_callbacks(
++    displays,
++    index,
++    following,
++    waiting,
++    "{vdd-guid}",
++    []() {
++      return std::vector<std::string> {R"(\\.\DISPLAY3)", R"(\\.\DISPLAY2)", R"(\\.\DISPLAY13)"};
++    },
++    []() {
++      return std::string {R"(\\.\DISPLAY13)"};
++    }
++  ));
++  EXPECT_EQ(index, 2);
++  EXPECT_EQ(displays[index], R"(\\.\DISPLAY13)");
++  EXPECT_TRUE(following);
++  EXPECT_FALSE(waiting);
++}
++
++TEST(VideoRefreshDisplaysTest, PreservesStockFallbackWhenOutputNameUnconfiguredOrLegacy) {
++  std::vector<std::string> displays;
++  int index = -1;
++  bool following = false;
++  bool waiting = false;
++
++  ASSERT_TRUE(video::refresh_displays_with_callbacks(
++    displays,
++    index,
++    following,
++    waiting,
++    "0",
++    []() {
++      return std::vector<std::string> {R"(\\.\DISPLAY3)", R"(\\.\DISPLAY2)"};
++    },
++    []() {
++      return std::string {};
++    }
++  ));
++  EXPECT_EQ(index, 0);
++  EXPECT_FALSE(following);
++
++  // While the active display stays enumerated (even if its index shifts or it transiently
++  // returns E_ACCESSDENIED during enumeration), stay on it instead of jumping to index 0.
++  ASSERT_TRUE(video::refresh_displays_with_callbacks(
++    displays,
++    index,
++    following,
++    waiting,
++    "0",
++    []() {
++      return std::vector<std::string> {R"(\\.\DISPLAY2)", R"(\\.\DISPLAY3)"};
++    },
++    []() {
++      return std::string {};
++    }
++  ));
++  EXPECT_EQ(index, 1);
++  EXPECT_EQ(displays[index], R"(\\.\DISPLAY3)");
++  EXPECT_FALSE(following);
++  EXPECT_FALSE(waiting);
++
++  // Previous display disappears: stock index-0 fallback applies unchanged.
++  ASSERT_TRUE(video::refresh_displays_with_callbacks(
++    displays,
++    index,
++    following,
++    waiting,
++    "0",
++    []() {
++      return std::vector<std::string> {R"(\\.\DISPLAY2)"};
++    },
++    []() {
++      return std::string {};
++    }
++  ));
++  EXPECT_EQ(index, 0);
++  EXPECT_EQ(displays[index], R"(\\.\DISPLAY2)");
++  EXPECT_FALSE(following);
++  EXPECT_FALSE(waiting);
++}
++
++TEST(VideoRefreshDisplaysTest, StaysOnManuallySwitchedDisplayDuringReinit) {
++  std::vector<std::string> displays {R"(\\.\DISPLAY3)", R"(\\.\DISPLAY10)"};
++  int index = 0;  // User explicitly switched away from configured DISPLAY10 to DISPLAY3.
++  bool following = false;
++  bool waiting = false;
++
++  ASSERT_TRUE(video::refresh_displays_with_callbacks(
++    displays,
++    index,
++    following,
++    waiting,
++    "{vdd-guid}",
++    []() {
++      return std::vector<std::string> {R"(\\.\DISPLAY3)", R"(\\.\DISPLAY10)"};
++    },
++    []() {
++      return std::string {R"(\\.\DISPLAY10)"};
++    }
++  ));
++  EXPECT_EQ(index, 0);
++  EXPECT_EQ(displays[index], R"(\\.\DISPLAY3)");
++  EXPECT_FALSE(following);
++}
++
++#ifdef _WIN32
++TEST(VideoRefreshDisplaysTest, DxgiDuplicationTestAcceptsAccessDeniedOnlyDuringEnumeration) {
++  // Capturable outputs are accepted in both enumeration and capture open.
++  EXPECT_TRUE(platf::dxgi::accept_duplication_test_status(S_OK, true));
++  EXPECT_TRUE(platf::dxgi::accept_duplication_test_status(S_OK, false));
++
++  // Transient E_ACCESSDENIED (e.g. mode switch or secure desktop) keeps an attached
++  // output enumerated, while actual capture open still fails so the re-init loop retries.
++  EXPECT_TRUE(platf::dxgi::accept_duplication_test_status(E_ACCESSDENIED, true));
++  EXPECT_FALSE(platf::dxgi::accept_duplication_test_status(E_ACCESSDENIED, false));
++
++  // Permanent or incompatible duplication errors stay excluded during enumeration and open.
++  EXPECT_FALSE(platf::dxgi::accept_duplication_test_status(DXGI_ERROR_UNSUPPORTED, true));
++  EXPECT_FALSE(platf::dxgi::accept_duplication_test_status(DXGI_ERROR_UNSUPPORTED, false));
++  EXPECT_FALSE(platf::dxgi::accept_duplication_test_status(E_INVALIDARG, true));
++  EXPECT_FALSE(platf::dxgi::accept_duplication_test_status(DXGI_ERROR_NOT_CURRENTLY_AVAILABLE, true));
++  EXPECT_FALSE(platf::dxgi::accept_duplication_test_status(DXGI_ERROR_SESSION_DISCONNECTED, true));
++}
++#endif
+-- 
+2.43.0
+

@@ -1,3 +1,119 @@
+Enhanced Sunshine 2026.914.233613-h8, based on Sunshine v2026.914.233613
+Upstream: https://github.com/SunshineStream/Sunshine
+(tag v2026.914.233613, commit 63d35f702ee9e362e43263742981836ec0710384)
+
+Not affiliated with or endorsed by LizardByte or the Sunshine project.
+
+LICENSE AND MODIFICATION NOTICE (GNU GPL v3.0)
+----------------------------------------------
+Enhanced Sunshine is a modified version of Sunshine, the self-hosted game
+stream host for Moonlight. It was modified by URSIEN LTDA on 2026-12-17 for
+use as an isolated streaming worker alongside Hydra Multi-Seat.
+
+Summary of modifications (h8):
+  - Re-resolve configured output_name after display re-enumeration so capture
+    follows the intended display across Windows GDI renumbering and name reuse.
+  - Wait while the configured display is temporarily unavailable instead of
+    silently falling back to display index 0 (preserving explicit hotkey
+    switches, session shutdown, and stock fallback when output_name is unset).
+  - Keep attached outputs that transiently return E_ACCESSDENIED during Windows
+    DXGI display enumeration in the enumerated list so mode switches and
+    secure-desktop transitions retry the active display instead of jumping to
+    another monitor.
+  - Build libvirtualhid's licence client without the Virtual HID Driver
+    broker's configuration header, so the purchase and account links of a
+    reported licence status are empty. Licence status, the Virtual HID Driver
+    and its licensing work as in upstream Sunshine.
+  - Fast-fail libvirtualhid's Windows broker named-pipe connect when the
+    optional libvirtualhid_broker service is not installed or not running, and
+    skip broker licence queries when gamepad_driver = vigembus is explicitly
+    configured, eliminating ~24 s of synchronous startup waits on systems
+    without the optional Virtual HID Driver broker.
+  - Add a loopback-only mTLS POST /api/hydra/retarget endpoint on the GameStream
+    HTTPS server so Hydra can retarget a running worker's capture display
+    (output_name and optional adapter_name) in-place without restarting
+    sunshine.exe or disconnecting active Moonlight clients.
+  - Decouple live capture and hardware encoder reinitialization from worker and
+    client transport lifetimes (POST /api/hydra/retarget/cross-adapter) so live
+    display retargeting across graphics adapters re-selects a native hardware
+    encoder on the target adapter (NVENC/AMF/QuickSync) or bridges captured
+    frames across D3D11 adapters when the target adapter lacks the negotiated
+    codec/chroma/HDR mode, forcing IDR refresh without disconnecting Moonlight.
+  - Split the worker into two roles of the same program, so a Moonlight
+    connection outlives the Windows session that is captured: an endpoint
+    (split_role = endpoint) that owns the client connection and captures
+    nothing, and replaceable sources (--source) that capture, encode and inject
+    input in one session and send the encoded stream to the endpoint over a
+    local pipe. Hydra attaches sources over a local control pipe.
+  - Build with hardware-encoder-only FFmpeg (NVENC/AMF/QSV/MF; without
+    libx264, libx265, or SVT-AV1).
+
+This component is licensed as a whole under the GNU General Public License,
+version 3 (GPL-3.0-only). The complete license text is provided alongside this
+notice (LICENSE in the worker archive; sunshine-LICENSE.txt in Hydra's notices
+folder). Nothing in the Hydra Multi-Seat License Agreement limits your rights
+under the GNU General Public License with respect to this component.
+
+NO WARRANTY
+-----------
+This program is distributed in the hope that it will be useful, but WITHOUT
+ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS
+FOR A PARTICULAR PURPOSE. See sections 15 and 16 of the GNU General Public
+License v3.0 (LICENSE) for more details.
+
+CORRESPONDING SOURCE CODE
+-------------------------
+The complete machine-readable Corresponding Source for this exact build
+(upstream Sunshine source and submodules, Hydra's patches, build scripts, and
+the source of FFmpeg and every statically linked library) is offered at no
+charge alongside Hydra releases at:
+
+  https://hydramultiseat.com/download/open-source/
+  https://hydramultiseat.com/download/open-source/sunshine-2026.914.233613-h8-source.tar.gz
+
+The README in that archive explains how to build it, and how to run a
+modified sunshine.exe on its own or with Hydra (as your own Sunshine, through
+"Use standard Sunshine instead" in Hydra's streaming settings).
+
+For questions or source requests, contact: support@hydramultiseat.com
+
+BUNDLED / STATICALLY LINKED THIRD-PARTY LIBRARIES
+-------------------------------------------------
+In addition to Sunshine (GPL-3.0), this worker binary links or bundles code
+from the following open-source projects under their respective licenses. Their
+full license texts and copyright notices are in THIRD-PARTY-LICENSES.txt (in
+the worker archive; sunshine-THIRD-PARTY-LICENSES.txt in Hydra's notices
+folder), and their source code is in the Corresponding Source archive.
+  - FFmpeg: libavcodec, libavutil, libswscale (GPL-2.0-or-later, as
+    configured with --enable-gpl; built from LizardByte/build-deps with
+    hardware encoder wrappers only), with NVIDIA nv-codec-headers (MIT) and
+    AMD AMF headers (MIT)
+  - moonlight-common-c (GPL-3.0-or-later), with ENet (MIT) and nanors (MIT)
+  - OpenSSL (Apache-2.0)
+  - libcurl (curl license) and its statically linked dependencies: libssh2
+    (BSD-3-Clause), brotli (MIT), zstd (BSD-3-Clause), libidn2
+    (LGPL-3.0-or-later or GPL-2.0-or-later), libunistring (LGPL-3.0-or-later
+    or GPL-2.0-or-later), libiconv (LGPL-2.1-or-later), libpsl (MIT)
+  - Boost (BSL-1.0)
+  - libopus (BSD-3-Clause)
+  - miniupnpc (BSD-3-Clause)
+  - MinHook (BSD-2-Clause)
+  - nlohmann/json (MIT)
+  - Intel oneVPL / libvpl (MIT)
+  - zlib / zlib1.dll (Zlib)
+  - libvirtualhid by LizardByte (MIT; its Windows keyboard and mouse protocol
+    headers carry LizardByte's LicenseRef-LizardByte-SAL-1.0 tag, see its
+    LICENSES/license-map.md; the Virtual HID Driver and broker are not
+    included)
+  - libdisplaydevice and lizardbyte-common by LizardByte (MIT), ViGEmClient
+    (MIT), Simple-Web-Server (MIT), TPCircularBuffer (Zlib), NVIDIA NVAPI (MIT)
+  - GCC runtime libraries libgcc and libstdc++ (GPL-3.0-or-later with the GCC
+    Runtime Library Exception 3.1)
+  - MinGW-w64 runtime and winpthreads (ZPL-2.1, MIT and BSD-style licenses;
+    see COPYING.MinGW-w64-runtime)
+
+UPSTREAM NOTICE (PRESERVED VERBATIM)
+------------------------------------
 ©2018 Valve Corporation. Steam and the Steam logo are trademarks and/or
 registered trademarks of Valve Corporation in the U.S. and/or other countries. All
 rights reserved.

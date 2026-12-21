@@ -1,536 +1,105 @@
-<div align="center">
-  <img
-    src="sunshine.svg"
-    alt="Sunshine icon"
-    width="256"
-/>
-  <h1 align="center">Sunshine</h1>
-  <h4 align="center">Self-hosted game stream host for Moonlight.</h4>
-</div>
+# Enhanced Sunshine
 
-<div align="center">
-  <a href="https://github.com/LizardByte/Sunshine"><img src="https://img.shields.io/github/stars/lizardbyte/sunshine.svg?logo=github&style=for-the-badge" alt="GitHub stars"></a>
-  <a href="https://github.com/LizardByte/Sunshine/releases/latest"><img src="https://img.shields.io/github/downloads/lizardbyte/sunshine/total.svg?style=for-the-badge&logo=github" alt="GitHub Releases"></a>
-  <a href="https://hub.docker.com/r/lizardbyte/sunshine"><img src="https://img.shields.io/docker/pulls/lizardbyte/sunshine.svg?style=for-the-badge&logo=docker" alt="Docker"></a>
-  <a href="https://github.com/LizardByte/Sunshine/pkgs/container/sunshine"><img src="https://img.shields.io/badge/dynamic/json.svg?url=https%3A%2F%2Fipitio.github.io%2Fbackage%2FLizardByte%2FSunshine%2Fsunshine.json&query=%24.downloads&label=ghcr%20pulls&style=for-the-badge&logo=github" alt="GHCR"></a>
-  <a href="https://flathub.org/apps/dev.lizardbyte.app.Sunshine"><img src="https://img.shields.io/flathub/downloads/dev.lizardbyte.app.Sunshine.svg?style=for-the-badge&logo=flathub" alt="Flathub installs"></a>
-  <a href="https://flathub.org/apps/dev.lizardbyte.app.Sunshine"><img src="https://img.shields.io/flathub/v/dev.lizardbyte.app.Sunshine.svg?style=for-the-badge&logo=flathub" alt="Flathub Version"></a>
-  <a href="https://github.com/microsoft/winget-pkgs/tree/master/manifests/l/LizardByte/Sunshine"><img src="https://img.shields.io/winget/v/LizardByte.Sunshine.svg?style=for-the-badge&logo=data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAYAAABzenr0AAAAAXNSR0IArs4c6QAAAARnQU1BAACxjwv8YQUAAAAJcEhZcwAADsMAAA7DAcdvqGQAAAHuSURBVFhH7ZfNTtRQGIYZiMDwN/IrCAqIhMSNKxcmymVwG+5dcDVsWHgDrtxwCYQVl+BChzDEwSnPY+eQ0sxoOz1mQuBNnpyvTdvz9jun5/SrjfxnJUkyQbMEz2ELduF1l0YUA3QyTrMAa2AnPtyOXsELeAYNyKtV2EC3k3lYgTOwg09ghy/BTp7CKBRV844BOpmmMV2+ySb4BmInG7AKY7AHH+EYqqhZo9PPBG/BVDlOizAD/XQFmnoPXzxRQX8M/CCYS48L6RIc4ygGHK9WGg9HZSZMUNRPVwNJGg5Hg2Qgqh4N3FsDsb6EmgYm07iwwvUxstdxJTwgmILf4CfZ6bb5OHANX8GN5x20IVxnG8ge94pt2xpwU3GnCwayF4Q2G2vgFLzHndFzQdk4q77nNfCdwL28qNyMtmEf3A1/QV5FjDiPWo5jrwf8TWZChTlgJvL4F9QL50/A43qVidTvLcuoM2wDQ1+IkgefgUpLcYwMVBqCKNJA2b0gKNocOIITOIef8C/F/CdMbh/GklynsSawKLHS8d9/B1x2LUqsfFyy3TMsWj5A1cLkotDbYO4JjWWZlZEGv8EbOIR1CAVN2eG8W5oNKgxaeC6DmTJjZs7ixUxpznLPLT+v4sXpoMLcLI3mzFSonDXIEI/M3QCIO4YuimBJ/gAAAABJRU5ErkJggg==" alt="Winget Version"></a>
-  <a href="https://github.com/LizardByte/Sunshine/actions/workflows/ci.yml?query=branch%3Amaster"><img src="https://img.shields.io/github/actions/workflow/status/lizardbyte/sunshine/ci.yml.svg?branch=master&label=CI%20build&logo=github&style=for-the-badge" alt="GitHub Workflow Status (CI)"></a>
-  <a href="https://github.com/LizardByte/Sunshine/actions/workflows/localize.yml?query=branch%3Amaster"><img src="https://img.shields.io/github/actions/workflow/status/lizardbyte/sunshine/localize.yml.svg?branch=master&label=localize%20build&logo=github&style=for-the-badge" alt="GitHub Workflow Status (localize)"></a>
-  <a href="https://codecov.io/gh/LizardByte/Sunshine"><img src="https://img.shields.io/endpoint.svg?url=https%3A%2F%2Fapp.lizardbyte.dev%2Fdashboard%2Fshields%2Fcodecov%2FSunshine.json&style=for-the-badge&logo=codecov" alt="Codecov"></a>
-  <a href="https://sonarcloud.io/project/overview?id=LizardByte_Sunshine"><img src="https://img.shields.io/sonar/quality_gate/LizardByte_Sunshine.svg?server=https%3A%2F%2Fsonarcloud.io&style=for-the-badge&logo=sonarqubecloud&label=sonarcloud" alt="SonarCloud"></a>
-</div>
+**A Windows-focused, GPL-3.0 build of [Sunshine](https://github.com/SunshineStream/Sunshine) engineered to stream an independent Windows desktop over Moonlight while someone else continues using your PC—with resilient display tracking, live cross-adapter retargeting, and sessions that survive Windows sign-out and seat transitions.**
 
-## ℹ️ About
+Maintained by [URSIEN](https://hydramultiseat.com) for [Hydra Multi-Seat](https://hydramultiseat.com), and published as free open-source software under the **GNU General Public License v3.0 (GPL-3.0-only)**.
 
-Sunshine is a self-hosted game stream host for Moonlight.
-Offering low-latency, cloud gaming server capabilities with support for AMD, Intel, and Nvidia GPUs for hardware
-encoding. Software encoding is also available. You can connect to Sunshine from any Moonlight client on a variety of
-devices. A web UI is provided to allow configuration, and client pairing, from your favorite web browser. Pair from
-the local server or any mobile device.
+> **Upstream attribution & non-affiliation:** Enhanced Sunshine is a modified version of [SunshineStream/Sunshine](https://github.com/SunshineStream/Sunshine) (currently based on tag `v2026.914.233613`, commit `63d35f70`). It is **not affiliated with or endorsed by LizardByte or the Sunshine project**.
 
-LizardByte has the full documentation hosted on [Read the Docs](https://docs.lizardbyte.dev/projects/sunshine)
+---
 
-* [Stable Docs](https://docs.lizardbyte.dev/projects/sunshine/latest/)
-* [Beta Docs](https://docs.lizardbyte.dev/projects/sunshine/master/)
+## Why Enhanced Sunshine Exists
 
-## 🎮 Feature Compatibility
+Upstream Sunshine is an outstanding self-hosted game stream host for [Moonlight](https://moonlight-stream.org/), designed primarily around a single interactive Windows desktop session streaming a mostly static monitor.
 
-<table>
-    <caption id="gamepad_emulation">Gamepad Emulation</caption>
-    <tr>
-        <th>Feature</th>
-        <th>FreeBSD</th>
-        <th>Linux</th>
-        <th>macOS</th>
-        <th>Windows</th>
-    </tr>
-    <tr>
-        <td colspan="5" align="center">
-        What type of gamepads can be emulated on the host.<br>
-        Clients may support other gamepads.
-        </td>
-    </tr>
-    <tr>
-        <td>Generic</td>
-        <td>🟡<sup>1</sup></td>
-        <td>✅</td>
-        <td>❌</td>
-        <td>✅</td>
-    </tr>
-    <tr>
-        <td>DualShock / DS4 (PlayStation 4)</td>
-        <td>🟡<sup>1</sup></td>
-        <td>✅</td>
-        <td>❌</td>
-        <td>✅</td>
-    </tr>
-    <tr>
-        <td>DualSense / DS5 (PlayStation 5)</td>
-        <td>🟡<sup>1</sup></td>
-        <td>✅</td>
-        <td>❌</td>
-        <td>✅</td>
-    </tr>
-    <tr>
-        <td>Nintendo Switch Pro</td>
-        <td>🟡<sup>1</sup></td>
-        <td>✅</td>
-        <td>❌</td>
-        <td>✅</td>
-    </tr>
-    <tr>
-        <td>Xbox 360</td>
-        <td>🟡<sup>1</sup></td>
-        <td>✅</td>
-        <td>❌</td>
-        <td>✅</td>
-    </tr>
-    <tr>
-        <td>Xbox One</td>
-        <td>🟡<sup>1</sup></td>
-        <td>✅</td>
-        <td>❌</td>
-        <td>✅</td>
-    </tr>
-    <tr>
-        <td>Xbox Series</td>
-        <td>🟡<sup>1</sup></td>
-        <td>✅</td>
-        <td>❌</td>
-        <td>✅</td>
-    </tr>
-</table>
+When streaming multi-monitor, multi-GPU, or multi-seat Windows workstations—where displays are renumbered, moved between users, switched between physical and virtual monitors, or locked and signed out—several structural gaps show up:
 
-> [!NOTE]
-> <sup>1</sup> Missing motion, touchpad input, battery state, RGB LEDs, adaptive triggers, and raw HID output reports.
+1. **Display renumbering and transient access errors break capture:** When Windows renumbers `\\.\DISPLAY*` indices or DXGI `DuplicateOutput()` transiently returns `E_ACCESSDENIED` during mode switches or secure-desktop transitions, capture can silently fall back to display index `0` instead of following the intended display.
+2. **Changing displays or GPUs drops the Moonlight stream:** Switching capture from one monitor to another—especially across graphics adapters (e.g., an iGPU and a discrete NVIDIA/AMD GPU)—normally requires restarting Sunshine and reconnecting Moonlight.
+3. **Windows session boundaries kill the stream:** Because Desktop Duplication, WASAPI loopback, and input injection are session-scoped on Windows, a process tied to one user session cannot outlive sign-out, Switch User, or moving a remote display to another workstation session.
+4. **Startup stalls without optional virtual-HID broker:** On systems without LizardByte's optional `libvirtualhid_broker` service installed, repeated named-pipe retries add ~24 seconds of synchronous startup delay before encoder probing and HTTP listen.
 
-<table>
-    <caption id="encoding_api">Encoding API</caption>
-    <tr>
-        <th>Encoding API</th>
-        <th>GPU Vendor</th>
-        <th>FreeBSD</th>
-        <th>Linux</th>
-        <th>macOS</th>
-        <th>Windows</th>
-    </tr>
-    <tr>
-        <td>AMF</td>
-        <td>AMD</td>
-        <td>➖</td>
-        <td>➖</td>
-        <td>➖</td>
-        <td>✅</td>
-    </tr>
-    <tr>
-        <td>Media Foundation</td>
-        <td>Qualcomm</td>
-        <td>➖</td>
-        <td>➖</td>
-        <td>➖</td>
-        <td>✅</td>
-    </tr>
-    <tr>
-        <td>NVENC</td>
-        <td>NVIDIA</td>
-        <td>➖</td>
-        <td>✅</td>
-        <td>➖</td>
-        <td>✅</td>
-    </tr>
-    <tr>
-        <td>QuickSync</td>
-        <td>Intel</td>
-        <td>➖</td>
-        <td>➖</td>
-        <td>➖</td>
-        <td>✅</td>
-    </tr>
-    <tr>
-        <td rowspan="3">VAAPI</td>
-        <td>AMD</td>
-        <td>✅</td>
-        <td>✅</td>
-        <td>➖</td>
-        <td>➖</td>
-    </tr>
-    <tr>
-        <td>Intel</td>
-        <td>✅</td>
-        <td>✅</td>
-        <td>➖</td>
-        <td>➖</td>
-    </tr>
-    <tr>
-        <td>NVIDIA</td>
-        <td>➖</td>
-        <td>✅</td>
-        <td>➖</td>
-        <td>➖</td>
-    </tr>
-    <tr>
-        <td rowspan="2">Video Toolbox</td>
-        <td>Apple</td>
-        <td>➖</td>
-        <td>➖</td>
-        <td>✅</td>
-        <td>➖</td>
-    </tr>
-    <tr>
-        <td>Intel</td>
-        <td>➖</td>
-        <td>➖</td>
-        <td>✅</td>
-        <td>➖</td>
-    </tr>
-    <tr>
-        <td rowspan="3">Vulkan Video</td>
-        <td>AMD</td>
-        <td>🟡</td>
-        <td>✅</td>
-        <td>➖</td>
-        <td>➖</td>
-    </tr>
-    <tr>
-        <td>Intel</td>
-        <td>🟡</td>
-        <td>🟡</td>
-        <td>➖</td>
-        <td>➖</td>
-    </tr>
-    <tr>
-        <td>NVIDIA</td>
-        <td>➖</td>
-        <td>🟡</td>
-        <td>➖</td>
-        <td>➖</td>
-    </tr>
-    <tr>
-        <td>Software</td>
-        <td>Any</td>
-        <td>✅</td>
-        <td>✅</td>
-        <td>✅</td>
-        <td>✅</td>
-    </tr>
-</table>
+Enhanced Sunshine addresses these problems with a minimal, auditable, unit-tested patch series on top of upstream Sunshine—without changing Moonlight protocol compatibility.
 
-<table>
-    <caption id="screen_capture">Screen Capture</caption>
-    <tr>
-        <th>Capture Method</th>
-        <th>FreeBSD</th>
-        <th>Linux</th>
-        <th>macOS</th>
-        <th>Windows</th>
-    </tr>
-    <tr>
-        <td>DXGI Desktop Duplication</td>
-        <td>➖</td>
-        <td>➖</td>
-        <td>➖</td>
-        <td>✅</td>
-    </tr>
-    <tr>
-        <td>KMS/DRM</td>
-        <td>✅</td>
-        <td>✅</td>
-        <td>➖</td>
-        <td>➖</td>
-    </tr>
-    <tr>
-        <td>NvFBC (X11 only)</td>
-        <td>➖</td>
-        <td>✅</td>
-        <td>➖</td>
-        <td>➖</td>
-    </tr>
-    <tr>
-        <td>ScreenCaptureKit</td>
-        <td>➖</td>
-        <td>➖</td>
-        <td>✅</td>
-        <td>➖</td>
-    </tr>
-    <tr>
-        <td>Wayland (wlroots)</td>
-        <td>✅</td>
-        <td>✅</td>
-        <td>➖</td>
-        <td>➖</td>
-    </tr>
-    <tr>
-        <td>Windows.Graphics.Capture</td>
-        <td>➖</td>
-        <td>➖</td>
-        <td>➖</td>
-        <td>🟡</td>
-    </tr>
-    <tr>
-        <td>&nbsp;&nbsp;↳ Portable</td>
-        <td>➖</td>
-        <td>➖</td>
-        <td>➖</td>
-        <td>✅</td>
-    </tr>
-    <tr>
-        <td>&nbsp;&nbsp;↳ Service</td>
-        <td>➖</td>
-        <td>➖</td>
-        <td>➖</td>
-        <td>❌</td>
-    </tr>
-    <tr>
-        <td>X11</td>
-        <td>✅</td>
-        <td>✅</td>
-        <td>➖</td>
-        <td>➖</td>
-    </tr>
-    <tr>
-        <td>XDG Desktop Portal</td>
-        <td>✅</td>
-        <td>✅</td>
-        <td>➖</td>
-        <td>➖</td>
-    </tr>
-    <tr>
-        <td>KWin Screencast</td>
-        <td>✅</td>
-        <td>✅</td>
-        <td>➖</td>
-        <td>➖</td>
-    </tr>
-</table>
+---
 
-<table>
-    <caption id="capture_encoding_compat">Capture → Encoding Compatibility (Linux/FreeBSD)</caption>
-    <tr>
-        <th>Capture Method</th>
-        <th>VAAPI</th>
-        <th>Vulkan Video</th>
-        <th>NVENC (CUDA)</th>
-        <th>Software</th>
-    </tr>
-    <tr>
-        <td>KMS/DRM</td>
-        <td>✅</td>
-        <td>✅</td>
-        <td>✅</td>
-        <td>✅</td>
-    </tr>
-    <tr>
-        <td>NvFBC</td>
-        <td>❌</td>
-        <td>❌</td>
-        <td>✅</td>
-        <td>❌</td>
-    </tr>
-    <tr>
-        <td>Wayland (wlroots)</td>
-        <td>✅</td>
-        <td>❌</td>
-        <td>✅</td>
-        <td>✅</td>
-    </tr>
-    <tr>
-        <td>X11</td>
-        <td>✅</td>
-        <td>❌</td>
-        <td>✅</td>
-        <td>✅</td>
-    </tr>
-    <tr>
-        <td>XDG Desktop Portal</td>
-        <td>✅</td>
-        <td>✅</td>
-        <td>✅</td>
-        <td>✅</td>
-    </tr>
-    <tr>
-        <td>KWin Screencast</td>
-        <td>✅</td>
-        <td>✅</td>
-        <td>✅</td>
-        <td>✅</td>
-    </tr>
-</table>
+## Key Improvements & Practical Benefits
 
-**Legend:** ✅ Supported | 🟡 Partial Support | ❌ Not Yet Supported | ➖ Not Applicable
+| Enhancement | What Changed | Practical Benefit |
+|---|---|---|
+| **1. Resilient Display Re-Resolution & Wait** (`Patch 0001`) | Re-resolves configured `output_name` via `libdisplaydevice` on every capture re-init; keeps outputs with transient DXGI `E_ACCESSDENIED` enumerated; waits cleanly on 200 ms retries instead of silently jumping to display `0`. | Streams stay locked to the intended physical or virtual monitor across GDI renumbering, resolution/HDR mode switches, and UAC/secure-desktop transitions—never leaking another monitor. Explicit `Ctrl+Alt+Shift+F1..F13` hotkeys and stock unconfigured fallback still work normally. |
+| **2. Session-Independent Endpoint / Source Split** (`Patch 0006`) | Splits `sunshine.exe` cleanly at Sunshine's internal mail bus into two roles: a Session-0 **endpoint** (owns HTTPS/RTSP/ENet/UDP, ciphers, sequence numbers, and monotonic frame counter) and a replaceable in-session **source** (capture, hardware encode, WASAPI loopback, and input injection over an overlapped local pipe). | A Moonlight connection stays live across Windows sign-out, Switch User, seat moves, and Clone/Extra display transitions. Same-seat replacements use **IDR-gated make-before-break handoffs** (~1 frame picture gap), while cross-seat transitions detach cleanly and reset held input. |
+| **3. Live In-Place & Cross-Adapter Display Retargeting** (`Patches 0004–0005`) | Adds loopback mTLS `POST /api/hydra/retarget` and decouples per-reinit encoder selection from startup `chosen_encoder` via a two-tier planner: **Tier 1** zero-copy native hardware encoder re-selection (`NVENC` ↔ `AMF` ↔ `QuickSync`), and **Tier 2** D3D11 cross-adapter staging/upload bridge when the capture GPU lacks the negotiated codec/chroma/HDR mode. | Move an active stream between displays on the same GPU or across heterogeneous GPUs without restarting `sunshine.exe` or disconnecting Moonlight. Forces a clean IDR keyframe without black-frame flashes. |
+| **4. Adapter-Keyed Encoder Probe Cache** (`Patch 0006`) | Caches hardware encoder capability probes per DXGI adapter LUID, PCI vendor/device ID, driver version, build version, and codec config, with automatic invalidation on config/driver change or capture failure. | Eliminates 14–19 s cold encoder probe stalls on subsequent source launches (`< 1 ms` restore), making session transitions and source swaps fast. |
+| **5. Fast Startup Without Optional HID Broker** (`Patch 0003`) | Checks Windows SCM service state on the first `ERROR_FILE_NOT_FOUND` for `\\.\pipe\libvirtualhid_broker` and skips broker license queries when `gamepad_driver = vigembus` is configured. | Removes ~24 s of unnecessary synchronous startup wait on machines without the optional broker service, while preserving full retry behavior whenever the broker is installed and running. |
+| **6. Hardware-Encoder-Only FFmpeg & Clean Licensing** (`Patch 0002`, `hw-only`) | Builds FFmpeg from pinned `LizardByte/build-deps` with hardware encoder wrappers only (`NVENC`, `AMF`, `QuickSync`, `Media Foundation`; no software `libx264`/`libx265`/`SVT-AV1`), and excludes non-redistributable `libvirtualhid` driver/broker files from compilation and Corresponding Source. | Smaller, auditable binary with strict GPL-3.0 compliance and verified `ninja -t deps` + `ldd` gates. Anyone building from source can opt into upstream prebuilt FFmpeg with `-FfmpegMode upstream-prebuilt`. |
 
-## 🖥️ System Requirements
+All 6 patches carry **29 GoogleTest unit tests** (`VideoRefreshDisplaysTest.*`, `VideoLiveRetargetTest.*`, `SplitWireTest.*`, `SplitProbeCacheTest.*`, `SplitHandoffTest.*`) run as a hard gate on every build.
 
-> [!WARNING]
-> These tables are a work in progress. Do not purchase hardware based on this information.
+---
 
-<table>
-    <caption id="minimum_requirements">Minimum Requirements</caption>
-    <tr>
-        <th>Component</th>
-        <th>Requirement</th>
-    </tr>
-    <tr>
-        <td rowspan="3">GPU</td>
-        <td>AMD: VCE 1.0 or higher, see: <a href="https://github.com/obsproject/obs-amd-encoder/wiki/Hardware-Support">obs-amd hardware support</a></td>
-    </tr>
-    <tr>
-        <td>
-            Intel:<br>
-            &nbsp;&nbsp;FreeBSD/Linux: VAAPI-compatible, see: <a href="https://www.intel.com/content/www/us/en/developer/articles/technical/linuxmedia-vaapi.html">VAAPI hardware support</a><br>
-            &nbsp;&nbsp;Windows: Skylake or newer with QuickSync encoding support
-        </td>
-    </tr>
-    <tr>
-        <td>Nvidia: NVENC enabled cards, see: <a href="https://developer.nvidia.com/video-encode-and-decode-gpu-support-matrix-new">nvenc support matrix</a></td>
-    </tr>
-    <tr>
-        <td rowspan="2">CPU</td>
-        <td>AMD: Ryzen 3 or higher</td>
-    </tr>
-    <tr>
-        <td>Intel: Core i3 or higher</td>
-    </tr>
-    <tr>
-        <td>RAM</td>
-        <td>4GB or more</td>
-    </tr>
-    <tr>
-        <td rowspan="6">OS</td>
-        <td>FreeBSD: 15.1+</td>
-    </tr>
-    <tr>
-        <td>Linux/Debian: 13+ (trixie)</td>
-    </tr>
-    <tr>
-        <td>Linux/Fedora: 43+</td>
-    </tr>
-    <tr>
-        <td>Linux/Ubuntu: 22.04+ (jammy)</td>
-    </tr>
-    <tr>
-        <td>macOS: 14.2+</td>
-    </tr>
-    <tr>
-        <td>Windows: 11+</td>
-    </tr>
-    <tr>
-        <td rowspan="2">Network</td>
-        <td>Host: 5GHz, 802.11ac</td>
-    </tr>
-    <tr>
-        <td>Client: 5GHz, 802.11ac</td>
-    </tr>
-</table>
+## How Enhanced Sunshine Relates to Hydra Multi-Seat
 
-<table>
-    <caption id="4k_suggestions">4k Suggestions</caption>
-    <tr>
-        <th>Component</th>
-        <th>Requirement</th>
-    </tr>
-    <tr>
-        <td rowspan="3">GPU</td>
-        <td>AMD: Video Coding Engine 3.1 or higher</td>
-    </tr>
-    <tr>
-        <td>
-            Intel:<br>
-            &nbsp;&nbsp;FreeBSD/Linux: HD Graphics 510 or higher<br>
-            &nbsp;&nbsp;Windows: Skylake or newer with QuickSync encoding support
-        </td>
-    </tr>
-    <tr>
-        <td>
-            Nvidia:<br>
-            &nbsp;&nbsp;FreeBSD/Linux: GeForce RTX 2000 series or higher<br>
-            &nbsp;&nbsp;Windows: Geforce GTX 1080 or higher
-        </td>
-    </tr>
-    <tr>
-        <td rowspan="2">CPU</td>
-        <td>AMD: Ryzen 5 or higher</td>
-    </tr>
-    <tr>
-        <td>Intel: Core i5 or higher</td>
-    </tr>
-    <tr>
-        <td rowspan="2">Network</td>
-        <td>Host: CAT5e ethernet or better</td>
-    </tr>
-    <tr>
-        <td>Client: CAT5e ethernet or better</td>
-    </tr>
-</table>
+It is important to draw a clear line between this open-source project and our commercial product:
 
-<table>
-    <caption id="hdr_suggestions">HDR Suggestions</caption>
-    <tr>
-        <th>Component</th>
-        <th>Requirement</th>
-    </tr>
-    <tr>
-        <td rowspan="3">GPU</td>
-        <td>AMD: Video Coding Engine 3.4 or higher</td>
-    </tr>
-    <tr>
-        <td>Intel: HD Graphics 730 or higher</td>
-    </tr>
-    <tr>
-        <td>Nvidia: Pascal-based GPU (GTX 10-series) or higher</td>
-    </tr>
-    <tr>
-        <td rowspan="2">CPU</td>
-        <td>AMD: Ryzen 5 or higher</td>
-    </tr>
-    <tr>
-        <td>Intel: Core i5 or higher</td>
-    </tr>
-    <tr>
-        <td rowspan="2">Network</td>
-        <td>Host: CAT5e ethernet or better</td>
-    </tr>
-    <tr>
-        <td>Client: CAT5e ethernet or better</td>
-    </tr>
-</table>
+- **Enhanced Sunshine (this repository — Open Source, GPL-3.0-only):**  
+  The standalone Windows streaming host (`sunshine.exe`) based on Sunshine. You have full rights under GPL-3.0 to inspect, modify, rebuild, and redistribute it at no charge, and to run it standalone with Moonlight or with your own tooling.
+- **[Hydra Multi-Seat](https://hydramultiseat.com) (Commercial Windows Software):**  
+  A separate multi-seat platform for Windows that lets multiple people use one PC simultaneously—each with their own independent desktop session, monitors, keyboard/mouse, audio, and optional remote workstations over Moonlight (on TVs, laptops, tablets, or away from home over private networks like Tailscale).
 
-## ❓ Support
+Hydra bundles Enhanced Sunshine as an **isolated worker component** (`C:\ProgramData\Hydra\streaming\worker\<version>\`) and communicates with it strictly as an independent external process (configuration files, command-line flags, loopback mTLS GameStream routes, and a documented local control pipe). Hydra never modifies a user's own `%ProgramFiles%\Sunshine` installation, and Hydra users can switch to their own standard or self-built Sunshine binary at any time via **"Use standard Sunshine instead"** in Hydra's streaming settings.
 
-Our support methods are listed in our [LizardByte Docs](https://docs.lizardbyte.dev/latest/about/support.html).
+If you are looking for turnkey multi-user remote workstations on one Windows PC—without manually managing sessions, virtual displays, per-seat audio, or worker pipes—take a look at **[Hydra Multi-Seat](https://hydramultiseat.com/remote-workstation/)**.
 
-## 💲 Sponsors and Supporters
+---
 
-<p align="center">
-  <img src='https://cdn.jsdelivr.net/gh/LizardByte/contributors@dist/sponsors.svg' alt="Sponsors"/>
-</p>
+## Current Release
 
-## 👥 Contributors
+| Field | Value |
+|---|---|
+| **Release** | `v2026.914.233613-h8` ([Release Notes](https://github.com/ursien/enhanced-sunshine/releases/tag/v2026.914.233613-h8)) |
+| **Upstream Base** | `SunshineStream/Sunshine` tag `v2026.914.233613` (`63d35f702ee9e362e43263742981836ec0710384`) |
+| **FFmpeg Build Mode** | `hw-only` (`LizardByte/build-deps` `v2026.910.121303`, commit `a1fe2841`) |
+| **Complete GPL-3.0 Corresponding Source** | [`sunshine-2026.914.233613-h8-source.tar.gz`](https://hydramultiseat.com/download/open-source/sunshine-2026.914.233613-h8-source.tar.gz) ([`.sha256`](https://hydramultiseat.com/download/open-source/sunshine-2026.914.233613-h8-source.tar.gz.sha256)) |
+| **Corresponding Source SHA-256** | `89659124accbf5f85d24fe5990a10078adf4c34c24f8c0339ec0d3e1a59c10fb` |
+| **All Open-Source Releases** | [hydramultiseat.com/download/open-source/](https://hydramultiseat.com/download/open-source/) |
 
-Thank you to all the contributors who have helped make Sunshine better!
+---
 
-### GitHub
+## Documentation
 
-<p align="center">
-  <img src='https://cdn.jsdelivr.net/gh/LizardByte/contributors@dist/github.Sunshine.svg' alt="GitHub contributors"/>
-</p>
+- [**Architecture & Technical Deep Dive**](docs/enhanced-sunshine/architecture.md) — Endpoint/source split design, attach-channel & source-link pipe protocol, two-tier cross-adapter encoder selection, IDR-gated make-before-break handoff, and display recovery semantics.
+- [**Building & Running on Windows**](docs/enhanced-sunshine/building.md) — One-command reproducible MSYS2 UCRT64 build, building from the Corresponding Source tarball, running unit tests, and running standalone or inside Hydra.
+- [**Changelog**](CHANGELOG.md) — Revision history (`h2` through `h8`).
+- [**Security & CVE Maintenance**](SECURITY.md) — How we track upstream Sunshine, OpenSSL, FFmpeg, and linked library security advisories.
 
-### CrowdIn
+---
 
-<p align="center">
-  <img src='https://cdn.jsdelivr.net/gh/LizardByte/contributors@dist/crowdin.606145.svg' alt="CrowdIn contributors"/>
-</p>
+## Quick Start: Building on Windows
 
-<div class="section_buttons">
+Prerequisites (installed once):
+- [MSYS2](https://www.msys2.org/) at `C:\msys64`
+- Native Windows Node.js LTS (`winget install OpenJS.NodeJS.LTS`)
 
-| Previous |                                       Next |
-|:---------|-------------------------------------------:|
-|          | [Getting Started](docs/getting_started.md) |
+Run from PowerShell:
+```powershell
+powershell -ExecutionPolicy Bypass -File hydra\third-party\sunshine\build-windows.ps1
+```
 
-</div>
+To build with upstream's prebuilt FFmpeg (including software encoders) instead of `hw-only`:
+```powershell
+powershell -ExecutionPolicy Bypass -File hydra\third-party\sunshine\build-windows.ps1 -FfmpegMode upstream-prebuilt
+```
 
-<details style="display: none;">
-  <summary></summary>
-  [TOC]
-</details>
+See [docs/enhanced-sunshine/building.md](docs/enhanced-sunshine/building.md) for offline builds from the Corresponding Source archive, running `sunshine.exe` standalone, and verifying build outputs.
+
+---
+
+## License & Corresponding Source
+
+- **License:** [GNU General Public License v3.0 (GPL-3.0-only)](LICENSE).
+- **Modification & Attribution Notice:** [NOTICE](NOTICE).
+- **Third-Party Library Licenses:** [THIRD-PARTY-LICENSES.txt](THIRD-PARTY-LICENSES.txt).
+- **Complete Corresponding Source:** Every released version's full machine-readable Corresponding Source (pinned upstream Sunshine + submodules, our patches, build scripts, pinned FFmpeg `build-deps`, and exact MSYS2 `.src.tar.zst` archives for every statically linked library) is permanently published at no charge and without login at [https://hydramultiseat.com/download/open-source/](https://hydramultiseat.com/download/open-source/).
+
+For questions, source requests, or security reports: `support@hydramultiseat.com`.

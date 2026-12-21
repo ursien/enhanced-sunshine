@@ -1,0 +1,727 @@
+From e75e993548c7fc8e31e03d7b2dc68b2f5d5e69e2 Mon Sep 17 00:00:00 2001
+From: Hydra Engineering <engineering@hydramultiseat.com>
+Date: Mon, 14 Dec 2026 10:57:08 +0100
+Subject: [PATCH] feat(video,nvhttp): add local mTLS /api/hydra/retarget for
+ live in-place display retargeting
+
+Allow Hydra's Front Door to retarget a running Enhanced Sunshine worker
+to a new display output_name (and optional adapter_name) in-place over
+its existing loopback mTLS HTTPS listener without restarting sunshine.exe
+or disconnecting active Moonlight clients.
+
+1. Guard config::video.output_name and adapter_name behind a mutex with a
+   monotonic target_generation counter and force_encoder_reprobe flag,
+   and expose video::current_video_config() for thread-safe snapshots.
+2. Add POST /api/hydra/retarget on nvhttp::https_server (mTLS client cert
+   verified + loopback peer IP check via net::from_address == net::PC).
+3. Interrupt active async and sync capture loops when target_generation
+   advances, release disp before re-enumerating displays on sync retries,
+   guard refresh_displays_with_callbacks against invalid indices on
+   transient empty display enumeration, reset configured-display tracking
+   cleanly, and re-probe encoders on next idle launch when retargeted
+   while idle.
+4. Read adapter_name thread-safely via ::video::current_display_target()
+   in display_base_t::init() and snapshot video config in nvhttp
+   launch/resume.
+---
+ src/nvhttp.cpp                        |  92 +++++++++++++-
+ src/platform/windows/display_base.cpp |   3 +-
+ src/video.cpp                         | 134 +++++++++++++++++---
+ src/video.h                           |  63 ++++++++++
+ tests/unit/test_video.cpp             | 168 ++++++++++++++++++++++++++
+ 5 files changed, 440 insertions(+), 20 deletions(-)
+
+diff --git a/src/nvhttp.cpp b/src/nvhttp.cpp
+index 8e33cad..e1bb497 100644
+--- a/src/nvhttp.cpp
++++ b/src/nvhttp.cpp
+@@ -1384,7 +1384,8 @@ namespace nvhttp {
+       // We want to prepare display only if there are no active sessions at
+       // the moment. This should be done before probing encoders as it could
+       // change the active displays.
+-      display_device::configure_display(config::video, *launch_session);
++      const auto video_cfg = video::current_video_config();
++      display_device::configure_display(video_cfg, *launch_session);
+ 
+       // Probe encoders again before streaming to ensure our chosen
+       // encoder matches the active GPU (which could have changed
+@@ -1496,7 +1497,8 @@ namespace nvhttp {
+       // We want to prepare display only if there are no active sessions at
+       // the moment. This should be done before probing encoders as it could
+       // change the active displays.
+-      display_device::configure_display(config::video, *launch_session);
++      const auto video_cfg = video::current_video_config();
++      display_device::configure_display(video_cfg, *launch_session);
+ 
+       // Probe encoders again before streaming to ensure our chosen
+       // encoder matches the active GPU (which could have changed
+@@ -1568,6 +1570,91 @@ namespace nvhttp {
+     display_device::revert_configuration();
+   }
+ 
++  /**
++   * @brief Retarget the captured display in-place without restarting Sunshine or dropping the stream.
++   *
++   * Restricted to loopback mTLS peers (Hydra Front Door). Accepts a JSON body containing
++   * `output_name` (required string) and optional `adapter_name` (string or null to clear).
++   *
++   * @param response HTTP response object to populate.
++   * @param request HTTP request data from the local client.
++   */
++  void hydra_retarget(resp_https_t response, req_https_t request) {
++    print_req<SunshineHTTPS>(request);
++
++    SimpleWeb::CaseInsensitiveMultimap headers;
++    headers.emplace("Content-Type", "application/json");
++    auto write_json = [&](const SimpleWeb::StatusCode status, const nlohmann::json &body) {
++      response->write(status, body.dump(), headers);
++      response->close_connection_after_response = true;
++    };
++
++    if (net::from_address(net::addr_to_normalized_string(request->remote_endpoint().address())) != net::PC) {
++      write_json(
++        SimpleWeb::StatusCode::client_error_forbidden,
++        nlohmann::json {{"status", false}, {"error", "loopback only"}}
++      );
++      return;
++    }
++
++    std::ostringstream body_stream;
++    body_stream << request->content.rdbuf();
++    const auto payload = nlohmann::json::parse(body_stream.str(), nullptr, false);
++    if (payload.is_discarded() || !payload.is_object()) {
++      write_json(
++        SimpleWeb::StatusCode::client_error_bad_request,
++        nlohmann::json {{"status", false}, {"error", "invalid json"}}
++      );
++      return;
++    }
++
++    const auto output_it = payload.find("output_name");
++    if (output_it == payload.end() || !output_it->is_string()) {
++      write_json(
++        SimpleWeb::StatusCode::client_error_bad_request,
++        nlohmann::json {{"status", false}, {"error", "missing or invalid output_name"}}
++      );
++      return;
++    }
++    const auto output_name = output_it->get<std::string>();
++
++    std::optional<std::string> adapter_storage;
++    std::optional<std::string_view> adapter_view;
++    if (const auto adapter_it = payload.find("adapter_name"); adapter_it != payload.end()) {
++      if (adapter_it->is_string()) {
++        adapter_storage = adapter_it->get<std::string>();
++        adapter_view = *adapter_storage;
++      } else if (adapter_it->is_null()) {
++        adapter_storage = std::string {};
++        adapter_view = *adapter_storage;
++      } else {
++        write_json(
++          SimpleWeb::StatusCode::client_error_bad_request,
++          nlohmann::json {{"status", false}, {"error", "invalid adapter_name"}}
++        );
++        return;
++      }
++    }
++
++    const auto applied = video::set_display_target(output_name, adapter_view);
++    const bool streaming = rtsp_stream::session_count() > 0;
++    BOOST_LOG(info) << "Hydra live retarget applied: output_name=["sv << applied.output_name
++                    << "], adapter_name=["sv << applied.adapter_name
++                    << "], generation="sv << applied.generation
++                    << ", streaming="sv << streaming;
++
++    write_json(
++      SimpleWeb::StatusCode::success_ok,
++      nlohmann::json {
++        {"status", true},
++        {"generation", applied.generation},
++        {"streaming", streaming},
++        {"output_name", applied.output_name},
++        {"adapter_name", applied.adapter_name},
++      }
++    );
++  }
++
+   /**
+    * @brief Return an application asset requested by the client.
+    *
+@@ -1702,6 +1789,7 @@ namespace nvhttp {
+       resume(host_audio, resp, req);
+     };
+     https_server.resource["^/cancel$"]["GET"] = cancel;
++    https_server.resource["^/api/hydra/retarget$"]["POST"] = hydra_retarget;
+ 
+     https_server.config.reuse_address = true;
+     https_server.config.address = net::get_bind_address(address_family);
+diff --git a/src/platform/windows/display_base.cpp b/src/platform/windows/display_base.cpp
+index df6c0a8..692548b 100644
+--- a/src/platform/windows/display_base.cpp
++++ b/src/platform/windows/display_base.cpp
+@@ -489,7 +489,8 @@ namespace platf::dxgi {
+       return -1;
+     }
+ 
+-    auto adapter_name = utf_utils::from_utf8(config::video.adapter_name);
++    const auto display_target = ::video::current_display_target();
++    auto adapter_name = utf_utils::from_utf8(display_target.adapter_name);
+     auto output_name = utf_utils::from_utf8(display_name);
+ 
+     adapter_t::pointer adapter_p;
+diff --git a/src/video.cpp b/src/video.cpp
+index 3257a35..cfa705a 100644
+--- a/src/video.cpp
++++ b/src/video.cpp
+@@ -8,6 +8,7 @@
+ #include <atomic>
+ #include <bitset>
+ #include <list>
++#include <mutex>
+ #include <thread>
+ #include <utility>
+ 
+@@ -1468,6 +1469,56 @@ namespace video {
+   };
+ 
+   static encoder_t *chosen_encoder;
++  static std::mutex display_target_mutex;  ///< Serializes live retarget reads/writes of `config::video.output_name` and `adapter_name`.
++  static std::atomic<uint64_t> display_target_generation_counter {0};  ///< Monotonic live-retarget counter.
++  static std::atomic<bool> force_encoder_reprobe {false};  ///< Forces `probe_encoders()` on the next idle launch after retarget.
++
++  display_target_t current_display_target() {
++    std::lock_guard lock {display_target_mutex};
++    return display_target_t {
++      config::video.output_name,
++      config::video.adapter_name,
++      display_target_generation_counter.load(std::memory_order_acquire),
++    };
++  }
++
++  config::video_t current_video_config() {
++    std::lock_guard lock {display_target_mutex};
++    return config::video;
++  }
++
++  uint64_t display_target_generation() {
++    return display_target_generation_counter.load(std::memory_order_acquire);
++  }
++
++  display_target_t set_display_target(
++    const std::string_view output_name,
++    const std::optional<std::string_view> adapter_name
++  ) {
++    std::lock_guard lock {display_target_mutex};
++    config::video.output_name.assign(output_name);
++    if (adapter_name.has_value()) {
++      config::video.adapter_name.assign(*adapter_name);
++    }
++    force_encoder_reprobe.store(true, std::memory_order_release);
++    const auto gen = display_target_generation_counter.fetch_add(1, std::memory_order_acq_rel) + 1;
++    return display_target_t {
++      config::video.output_name,
++      config::video.adapter_name,
++      gen,
++    };
++  }
++
++  void apply_retarget_state(
++    const std::string_view configured_output_name,
++    int &current_display_index,
++    bool &following_configured,
++    bool &waiting_for_configured
++  ) {
++    current_display_index = -1;
++    following_configured = !configured_output_name.empty() && configured_output_name != "0"sv;
++    waiting_for_configured = false;
++  }
+   int active_hevc_mode;  ///< HEVC mode selected by the most recent encoder probe.
+   int active_av1_mode;  ///< AV1 mode selected by the most recent encoder probe.
+   bool last_encoder_probe_supported_ref_frames_invalidation = false;  ///< Whether the last probe found reference-frame invalidation support.
+@@ -1539,7 +1590,8 @@ namespace video {
+       }
+ 
+       current_display_index = std::clamp(*switch_display_event->pop(), 0, static_cast<int>(display_names.size()) - 1);
+-      const auto output_name {display_device::map_output_name(config::video.output_name)};
++      const auto target = current_display_target();
++      const auto output_name {display_device::map_output_name(target.output_name)};
+       following_configured = !output_name.empty() && display_names[current_display_index] == output_name;
+       waiting_for_configured = false;
+       return true;
+@@ -1574,7 +1626,7 @@ namespace video {
+         BOOST_LOG(error) << "No displays were found after reenumeration!"sv;
+       }
+       display_names = std::move(old_display_names);
+-      return !following_configured;
++      return !following_configured && current_display_index >= 0 && std::cmp_less(current_display_index, display_names.size());
+     }
+     if (display_names.empty()) {
+       display_names.emplace_back(output_name);
+@@ -1649,19 +1701,20 @@ namespace video {
+     std::vector<std::string> &display_names,
+     int &current_display_index,
+     bool &following_configured,
+-    bool &waiting_for_configured
++    bool &waiting_for_configured,
++    const std::string_view configured_output_name
+   ) {
+     return refresh_displays_with_callbacks(
+       display_names,
+       current_display_index,
+       following_configured,
+       waiting_for_configured,
+-      config::video.output_name,
++      configured_output_name,
+       [dev_type]() {
+         return platf::display_names(dev_type);
+       },
+-      []() {
+-        return display_device::map_output_name(config::video.output_name);
++      [configured_output_name]() {
++        return display_device::map_output_name(std::string {configured_output_name});
+       }
+     );
+   }
+@@ -1709,7 +1762,16 @@ namespace video {
+     int display_p = -1;
+     bool following_configured_display = false;
+     bool waiting_for_configured_display = false;
+-    refresh_displays(encoder.platform_formats->dev_type, display_names, display_p, following_configured_display, waiting_for_configured_display);
++    const auto initial_target = current_display_target();
++    uint64_t applied_target_generation = initial_target.generation;
++    refresh_displays(
++      encoder.platform_formats->dev_type,
++      display_names,
++      display_p,
++      following_configured_display,
++      waiting_for_configured_display,
++      initial_target.output_name
++    );
+     auto disp = platf::display(encoder.platform_formats->dev_type, display_names[display_p], capture_ctxs.front().config);
+     if (!disp) {
+       return;
+@@ -1843,7 +1905,7 @@ namespace video {
+           capture_ctxs.emplace_back(std::move(*capture_ctx_queue->pop()));
+         }
+ 
+-        if (switch_display_event->peek()) {
++        if (switch_display_event->peek() || display_target_generation() != applied_target_generation) {
+           artificial_reinit = true;
+           return false;
+         }
+@@ -1897,13 +1959,25 @@ namespace video {
+               // only support a single display session per device/application.
+               disp.reset();
+ 
++              const auto target = current_display_target();
++              if (target.generation != applied_target_generation) {
++                apply_retarget_state(
++                  target.output_name,
++                  display_p,
++                  following_configured_display,
++                  waiting_for_configured_display
++                );
++                applied_target_generation = target.generation;
++              }
++
+               // Refresh display names since a display removal might have caused the reinitialization
+               const bool display_ready = refresh_displays(
+                 encoder.platform_formats->dev_type,
+                 display_names,
+                 display_p,
+                 following_configured_display,
+-                waiting_for_configured_display
++                waiting_for_configured_display,
++                target.output_name
+               );
+ 
+               // Process any pending display switch with the new list of displays
+@@ -1923,6 +1997,9 @@ namespace video {
+               // reset_display() will sleep between retries
+               reset_display(disp, encoder.platform_formats->dev_type, display_names[display_p], capture_ctxs.front().config);
+               if (disp) {
++                if (display_target_generation() != applied_target_generation) {
++                  continue;
++                }
+                 break;
+               }
+             }
+@@ -2822,7 +2899,8 @@ namespace video {
+     std::vector<std::string> &display_names,
+     int &display_p,
+     bool &following_configured_display,
+-    bool &waiting_for_configured_display
++    bool &waiting_for_configured_display,
++    uint64_t &applied_target_generation
+   ) {
+     const auto &encoder = *chosen_encoder;
+ 
+@@ -2840,6 +2918,9 @@ namespace video {
+     }
+ 
+     while (encode_session_ctx_queue.running()) {
++      // Release any previously opened display session before re-enumerating displays on retry.
++      disp.reset();
++
+       // Drain sessions that requested shutdown while waiting for a display to return
+       KITTY_WHILE_LOOP(auto pos = std::begin(synced_session_ctxs), pos != std::end(synced_session_ctxs), {
+         if ((*pos)->shutdown_event->peek()) {
+@@ -2853,13 +2934,25 @@ namespace video {
+         return encode_e::ok;
+       }
+ 
++      const auto target = current_display_target();
++      if (target.generation != applied_target_generation) {
++        apply_retarget_state(
++          target.output_name,
++          display_p,
++          following_configured_display,
++          waiting_for_configured_display
++        );
++        applied_target_generation = target.generation;
++      }
++
+       // Refresh display names since a display removal might have caused the reinitialization
+       const bool display_ready = refresh_displays(
+         encoder.platform_formats->dev_type,
+         display_names,
+         display_p,
+         following_configured_display,
+-        waiting_for_configured_display
++        waiting_for_configured_display,
++        target.output_name
+       );
+ 
+       // Process any pending display switch with the new list of displays
+@@ -2879,6 +2972,9 @@ namespace video {
+       // reset_display() will sleep between retries
+       reset_display(disp, encoder.platform_formats->dev_type, display_names[display_p], synced_session_ctxs.front()->config);
+       if (disp) {
++        if (display_target_generation() != applied_target_generation) {
++          continue;
++        }
+         break;
+       }
+     }
+@@ -2969,7 +3065,7 @@ namespace video {
+           ++pos;
+         })
+ 
+-        if (switch_display_event->peek()) {
++        if (switch_display_event->peek() || display_target_generation() != applied_target_generation) {
+           ec = platf::capture_e::reinit;
+           return false;
+         }
+@@ -3028,7 +3124,8 @@ namespace video {
+     int display_p = -1;
+     bool following_configured_display = false;
+     bool waiting_for_configured_display = false;
+-    while (encode_run_sync(synced_session_ctxs, ctx, display_names, display_p, following_configured_display, waiting_for_configured_display) == encode_e::reinit) {}
++    uint64_t applied_target_generation = display_target_generation();
++    while (encode_run_sync(synced_session_ctxs, ctx, display_names, display_p, following_configured_display, waiting_for_configured_display, applied_target_generation) == encode_e::reinit) {}
+   }
+ 
+   /**
+@@ -3232,7 +3329,8 @@ namespace video {
+    * @brief Validate encoder before it is used.
+    */
+   bool validate_encoder(encoder_t &encoder, bool expect_failure) {
+-    const auto output_name {display_device::map_output_name(config::video.output_name)};
++    const auto target = current_display_target();
++    const auto output_name {display_device::map_output_name(target.output_name)};
+     std::shared_ptr<platf::display_t> disp;
+ 
+     BOOST_LOG(info) << "Trying encoder ["sv << encoder.name << ']';
+@@ -3438,7 +3536,8 @@ namespace video {
+     auto encoder_list = encoders;
+ 
+     // If we already have a good encoder, check to see if another probe is required
+-    if (chosen_encoder && !(chosen_encoder->flags & ALWAYS_REPROBE) && !platf::needs_encoder_reenumeration()) {
++    const bool reprobe_requested = force_encoder_reprobe.exchange(false, std::memory_order_acq_rel);
++    if (chosen_encoder && !(chosen_encoder->flags & ALWAYS_REPROBE) && !reprobe_requested && !platf::needs_encoder_reenumeration()) {
+       return 0;
+     }
+ 
+@@ -3581,9 +3680,10 @@ namespace video {
+     }
+ 
+     if (chosen_encoder == nullptr) {
+-      const auto output_name {display_device::map_output_name(config::video.output_name)};
++      const auto target = current_display_target();
++      const auto output_name {display_device::map_output_name(target.output_name)};
+       BOOST_LOG(fatal) << "Unable to find display or encoder during startup."sv;
+-      if (!config::video.adapter_name.empty() || !output_name.empty()) {
++      if (!target.adapter_name.empty() || !output_name.empty()) {
+         BOOST_LOG(fatal) << "Please ensure your manually chosen GPU and monitor are connected and powered on."sv;
+       } else {
+         BOOST_LOG(fatal) << "Please check that a display is connected and powered on."sv;
+diff --git a/src/video.h b/src/video.h
+index c695abb..fdfb450 100644
+--- a/src/video.h
++++ b/src/video.h
+@@ -6,6 +6,7 @@
+ 
+ // standard includes
+ #include <chrono>
++#include <cstdint>
+ #include <functional>
+ #include <optional>
+ #include <string>
+@@ -13,6 +14,7 @@
+ #include <vector>
+ 
+ // local includes
++#include "config.h"
+ #include "input.h"
+ #include "platform/common.h"
+ #include "thread_safe.h"
+@@ -68,6 +70,67 @@ namespace video {
+    */
+   int select_h264_profile(std::string_view encoder_name, const config_t &config, int amd_coder);
+ 
++  /**
++   * @brief Thread-safe snapshot of the configured capture display target.
++   */
++  struct display_target_t {
++    std::string output_name;  ///< Configured display output identifier (`""` or `"0"` = default primary).
++    std::string adapter_name;  ///< Optional DXGI adapter description filter (`""` = search all adapters).
++    uint64_t generation = 0;  ///< Monotonic retarget generation counter.
++  };
++
++  /**
++   * @brief Return a thread-safe snapshot of the current capture display target.
++   *
++   * @return Snapshot containing `output_name`, `adapter_name`, and the current retarget generation.
++   */
++  display_target_t current_display_target();
++
++  /**
++   * @brief Return a thread-safe copy of `config::video` synchronized with live retarget updates.
++   *
++   * @return Copy of `config::video` taken while holding the display-target mutex.
++   */
++  config::video_t current_video_config();
++
++  /**
++   * @brief Return the current monotonic retarget generation counter without locking.
++   *
++   * @return Monotonic generation counter incremented by `set_display_target()`.
++   */
++  uint64_t display_target_generation();
++
++  /**
++   * @brief Atomically update the configured capture display target and request live re-init.
++   *
++   * Updates `config::video.output_name` (and optionally `config::video.adapter_name`), advances the
++   * monotonic retarget generation so any active capture loop interrupts and switches cleanly without
++   * dropping the client session, and marks encoders for re-probing before the next idle session launch.
++   *
++   * @param output_name New configured display output identifier (`""` or `"0"` for unconfigured primary).
++   * @param adapter_name Optional new DXGI adapter description (`std::nullopt` leaves unchanged; empty string clears).
++   * @return Applied target snapshot including the new generation counter.
++   */
++  display_target_t set_display_target(
++    std::string_view output_name,
++    std::optional<std::string_view> adapter_name = std::nullopt
++  );
++
++  /**
++   * @brief Reset capture-loop display tracking state when a live retarget generation arrives.
++   *
++   * @param configured_output_name Newly configured `output_name` value.
++   * @param current_display_index Reset to `-1` so re-resolution targets the new output.
++   * @param following_configured Set `true` for an explicit output target, `false` for `""` or `"0"`.
++   * @param waiting_for_configured Cleared so the new target is evaluated freshly.
++   */
++  void apply_retarget_state(
++    std::string_view configured_output_name,
++    int &current_display_index,
++    bool &following_configured,
++    bool &waiting_for_configured
++  );
++
+   /**
+    * @brief Refresh display names and select the next display index to capture.
+    *
+diff --git a/tests/unit/test_video.cpp b/tests/unit/test_video.cpp
+index 85a251e..2dc84e8 100644
+--- a/tests/unit/test_video.cpp
++++ b/tests/unit/test_video.cpp
+@@ -627,6 +627,174 @@ TEST(VideoRefreshDisplaysTest, StaysOnManuallySwitchedDisplayDuringReinit) {
+   EXPECT_FALSE(following);
+ }
+ 
++TEST(VideoLiveRetargetTest, RetargetSwitchesBetweenExplicitDisplaysAndWaitsWhenAbsent) {
++  std::vector<std::string> displays {R"(\\.\DISPLAY1)", R"(\\.\DISPLAY10)"};
++  int index = 0;
++  bool following = true;
++  bool waiting = false;
++
++  // Switch from physical DISPLAY1 to virtual {vdd-guid} which is not yet attached.
++  video::apply_retarget_state("{vdd-guid}", index, following, waiting);
++  EXPECT_EQ(index, -1);
++  EXPECT_TRUE(following);
++  EXPECT_FALSE(waiting);
++
++  EXPECT_FALSE(video::refresh_displays_with_callbacks(
++    displays,
++    index,
++    following,
++    waiting,
++    "{vdd-guid}",
++    []() {
++      return std::vector<std::string> {R"(\\.\DISPLAY1)"};
++    },
++    []() {
++      return std::string {};
++    }
++  ));
++  EXPECT_EQ(index, -1);
++  EXPECT_TRUE(following);
++  EXPECT_TRUE(waiting);
++
++  // Once {vdd-guid} attaches, capture resolves onto it without index-0 fallback.
++  ASSERT_TRUE(video::refresh_displays_with_callbacks(
++    displays,
++    index,
++    following,
++    waiting,
++    "{vdd-guid}",
++    []() {
++      return std::vector<std::string> {R"(\\.\DISPLAY1)", R"(\\.\DISPLAY10)"};
++    },
++    []() {
++      return std::string {R"(\\.\DISPLAY10)"};
++    }
++  ));
++  EXPECT_EQ(index, 1);
++  EXPECT_EQ(displays[index], R"(\\.\DISPLAY10)");
++  EXPECT_TRUE(following);
++  EXPECT_FALSE(waiting);
++}
++
++TEST(VideoLiveRetargetTest, RetargetHandlesFallbackZeroAndExplicitTransitions) {
++  std::vector<std::string> displays {R"(\\.\DISPLAY1)", R"(\\.\DISPLAY10)"};
++  int index = 0;
++  bool following = false;  // Started on "0" fallback or after manual hotkey switch.
++  bool waiting = false;
++
++  // Retargeting from "0" -> explicit {vdd-guid} must re-enable configured following.
++  video::apply_retarget_state("{vdd-guid}", index, following, waiting);
++  ASSERT_TRUE(video::refresh_displays_with_callbacks(
++    displays,
++    index,
++    following,
++    waiting,
++    "{vdd-guid}",
++    []() {
++      return std::vector<std::string> {R"(\\.\DISPLAY1)", R"(\\.\DISPLAY10)"};
++    },
++    []() {
++      return std::string {R"(\\.\DISPLAY10)"};
++    }
++  ));
++  EXPECT_EQ(index, 1);
++  EXPECT_TRUE(following);
++
++  // Retargeting from {vdd-guid} -> "0" switches cleanly back to unconfigured primary index 0.
++  video::apply_retarget_state("0", index, following, waiting);
++  EXPECT_FALSE(following);
++  ASSERT_TRUE(video::refresh_displays_with_callbacks(
++    displays,
++    index,
++    following,
++    waiting,
++    "0",
++    []() {
++      return std::vector<std::string> {R"(\\.\DISPLAY1)", R"(\\.\DISPLAY10)"};
++    },
++    []() {
++      return std::string {};
++    }
++  ));
++  EXPECT_EQ(index, 0);
++  EXPECT_EQ(displays[index], R"(\\.\DISPLAY1)");
++  EXPECT_FALSE(following);
++}
++
++TEST(VideoLiveRetargetTest, SetDisplayTargetUpdatesGenerationAndAdapterSemantics) {
++  const auto saved = video::current_display_target();
++  const auto base_gen = video::display_target_generation();
++
++  const auto first = video::set_display_target("{phys-guid}", "NVIDIA GeForce RTX 5090");
++  EXPECT_EQ(first.generation, base_gen + 1);
++  EXPECT_EQ(first.output_name, "{phys-guid}");
++  EXPECT_EQ(first.adapter_name, "NVIDIA GeForce RTX 5090");
++
++  // Omitting adapter_name preserves the existing adapter filter.
++  const auto second = video::set_display_target("{vdd-guid}");
++  EXPECT_EQ(second.generation, base_gen + 2);
++  EXPECT_EQ(second.output_name, "{vdd-guid}");
++  EXPECT_EQ(second.adapter_name, "NVIDIA GeForce RTX 5090");
++
++  // Passing an empty adapter_name explicitly clears the adapter filter.
++  const auto third = video::set_display_target("{vdd-guid-2}", std::string_view {});
++  EXPECT_EQ(third.generation, base_gen + 3);
++  EXPECT_EQ(third.output_name, "{vdd-guid-2}");
++  EXPECT_TRUE(third.adapter_name.empty());
++  EXPECT_EQ(video::display_target_generation(), base_gen + 3);
++
++  // Restore prior global config state so subsequent tests see the original config.
++  (void) video::set_display_target(saved.output_name, std::string_view {saved.adapter_name});
++}
++
++TEST(VideoLiveRetargetTest, RetargetToZeroWaitsOnTransientEmptyEnumeration) {
++  std::vector<std::string> displays {R"(\\.\DISPLAY1)", R"(\\.\DISPLAY10)"};
++  int index = 1;
++  bool following = true;
++  bool waiting = false;
++
++  // Retarget from an explicit virtual display back to unconfigured primary ("0") sets index = -1.
++  video::apply_retarget_state("0", index, following, waiting);
++  EXPECT_EQ(index, -1);
++  EXPECT_FALSE(following);
++
++  // If enum_displays() transiently returns empty during a mode/desktop transition, refresh must
++  // return false so callers retry instead of indexing displays[-1].
++  EXPECT_FALSE(video::refresh_displays_with_callbacks(
++    displays,
++    index,
++    following,
++    waiting,
++    "0",
++    []() {
++      return std::vector<std::string> {};
++    },
++    []() {
++      return std::string {};
++    }
++  ));
++  EXPECT_EQ(index, -1);
++  EXPECT_FALSE(following);
++
++  // Once displays reappear, initial selection resolves cleanly to index 0.
++  ASSERT_TRUE(video::refresh_displays_with_callbacks(
++    displays,
++    index,
++    following,
++    waiting,
++    "0",
++    []() {
++      return std::vector<std::string> {R"(\\.\DISPLAY1)", R"(\\.\DISPLAY10)"};
++    },
++    []() {
++      return std::string {};
++    }
++  ));
++  EXPECT_EQ(index, 0);
++  EXPECT_EQ(displays[index], R"(\\.\DISPLAY1)");
++  EXPECT_FALSE(following);
++}
++
+ #ifdef _WIN32
+ TEST(VideoRefreshDisplaysTest, DxgiDuplicationTestAcceptsAccessDeniedOnlyDuringEnumeration) {
+   // Capturable outputs are accepted in both enumeration and capture open.
+-- 
+2.43.0
+

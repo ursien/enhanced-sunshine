@@ -1,0 +1,3920 @@
+From 943313cf782adf0a8e14e054c973ae0896cbaa6c Mon Sep 17 00:00:00 2001
+From: Hydra Engineering <engineering@hydramultiseat.com>
+Date: Thu, 17 Dec 2026 09:06:48 +0100
+Subject: [PATCH] feat(split): endpoint/source split for a connection that
+ outlives its capture session
+
+Run one sunshine.exe in two roles, cut at the existing mail bus, so a
+Moonlight connection survives a change of the Windows session that is
+captured (seat moves, On/Off, sign-out, Switch user, Clone/Extra):
+
+- Endpoint (conf split_role = endpoint): session 0, no display, encoder
+  or input of its own. Owns HTTPS launch/resume, RTSP, the ENet control
+  peer, the video and audio UDP peers, their ciphers and sequence numbers
+  and a frame counter that only goes up. Start-up skips the tray, the
+  gamepad licence query, display_device, nvprefs and platf::init, and
+  opens listeners only after the first source reported its encoder caps.
+  Does not serve /api/hydra/retarget (RETARGET on the attach channel).
+- Source (--source <pipe>): a worker's start-up in the target session,
+  then capture+encode (patches 0001/0004/0005 unchanged inside it), audio
+  loopback and input injection, relaying encoded frames, Opus packets,
+  HDR and gamepad feedback over a local pipe instead of the network.
+
+The Hydra service creates both pipes (SYSTEM-only): the attach channel
+(service <-> endpoint: ATTACH/DETACH/END/RETARGET in; SESSION_STARTED/
+SESSION_ENDED/SOURCE_LOST/STATE/SOURCE_STREAMING out), reconnected by
+the endpoint after any loss, and one source link per source whose
+connected server end it duplicates into the endpoint.
+
+The endpoint renumbers each run's frames from its first IDR, delivers
+nothing (frames, sound, input) from a source before that IDR, turns RFI
+ranges from an earlier source into IDR requests, ignores stale epochs,
+replays the client's pads to a new source in a neutral state, sends STOP
+(input reset in the old session) before ending a released source's
+link, and keeps a client with no source connected on its last picture
+until the service attaches the next one or sends END.
+
+All pipe I/O is overlapped (FILE_FLAG_OVERLAPPED on every end): a
+synchronous handle serializes a pending read with every write.
+
+Includes SplitWireTest.* in tests/unit/test_split.cpp.
+---
+ cmake/compile_definitions/common.cmake        |   9 +
+ src/config.cpp                                |  11 +
+ src/config.h                                  |  10 +
+ src/display_device.cpp                        |  48 +-
+ src/main.cpp                                  | 111 +++-
+ src/nvhttp.cpp                                |  17 +-
+ src/platform/windows/display_base.cpp         | 102 +--
+ src/platform/windows/misc.cpp                 |  26 +-
+ src/split/endpoint.cpp                        | 628 ++++++++++++++++++
+ src/split/endpoint.h                          |  67 ++
+ src/split/handoff.h                           | 143 ++++
+ src/split/probe_cache.cpp                     | 400 +++++++++++
+ src/split/probe_cache.h                       |  96 +++
+ src/split/source.cpp                          | 316 +++++++++
+ src/split/source.h                            |  53 ++
+ src/split/wire.cpp                            | 316 +++++++++
+ src/split/wire.h                              | 233 +++++++
+ src/stream.cpp                                |  53 +-
+ src/stream.h                                  |   3 +
+ src/video.cpp                                 | 108 +++
+ src/video.h                                   |   6 +
+ tests/integration/test_config_consistency.cpp |  10 +-
+ tests/unit/test_split.cpp                     | 574 ++++++++++++++++
+ 23 files changed, 3240 insertions(+), 100 deletions(-)
+ create mode 100644 src/split/endpoint.cpp
+ create mode 100644 src/split/endpoint.h
+ create mode 100644 src/split/handoff.h
+ create mode 100644 src/split/probe_cache.cpp
+ create mode 100644 src/split/probe_cache.h
+ create mode 100644 src/split/source.cpp
+ create mode 100644 src/split/source.h
+ create mode 100644 src/split/wire.cpp
+ create mode 100644 src/split/wire.h
+ create mode 100644 tests/unit/test_split.cpp
+
+diff --git a/cmake/compile_definitions/common.cmake b/cmake/compile_definitions/common.cmake
+index 94fbb142..8737ac69 100644
+--- a/cmake/compile_definitions/common.cmake
++++ b/cmake/compile_definitions/common.cmake
+@@ -169,6 +169,15 @@ set(SUNSHINE_TARGET_FILES
+         "${CMAKE_SOURCE_DIR}/src/rtsp.h"
+         "${CMAKE_SOURCE_DIR}/src/stream.cpp"
+         "${CMAKE_SOURCE_DIR}/src/stream.h"
++        "${CMAKE_SOURCE_DIR}/src/split/wire.cpp"
++        "${CMAKE_SOURCE_DIR}/src/split/wire.h"
++        "${CMAKE_SOURCE_DIR}/src/split/endpoint.cpp"
++        "${CMAKE_SOURCE_DIR}/src/split/endpoint.h"
++        "${CMAKE_SOURCE_DIR}/src/split/handoff.h"
++        "${CMAKE_SOURCE_DIR}/src/split/probe_cache.cpp"
++        "${CMAKE_SOURCE_DIR}/src/split/probe_cache.h"
++        "${CMAKE_SOURCE_DIR}/src/split/source.cpp"
++        "${CMAKE_SOURCE_DIR}/src/split/source.h"
+         "${CMAKE_SOURCE_DIR}/src/video.cpp"
+         "${CMAKE_SOURCE_DIR}/src/video.h"
+         "${CMAKE_SOURCE_DIR}/src/video_colorspace.cpp"
+diff --git a/src/config.cpp b/src/config.cpp
+index e0e86473..362be796 100644
+--- a/src/config.cpp
++++ b/src/config.cpp
+@@ -711,6 +711,15 @@ namespace config {
+     }
+   }  // namespace dd
+ 
++  /**
++   * @brief Default endpoint/source split values: a whole worker.
++   */
++  split_t split {
++    {},  // role
++    {},  // attach_pipe
++    {},  // link
++  };
++
+   /**
+    * @brief Default video configuration values used before file and CLI overrides.
+    */
+@@ -1698,6 +1707,8 @@ namespace config {
+     string_f(vars, "encoder", video.encoder);
+     string_f(vars, "adapter_name", video.adapter_name);
+     string_f(vars, "output_name", video.output_name);
++    string_f(vars, "split_role", split.role);
++    string_f(vars, "split_attach_pipe", split.attach_pipe);
+ 
+     generic_f(vars, "dd_configuration_option", video.dd.configuration_option, dd::config_option_from_view);
+     generic_f(vars, "dd_resolution_option", video.dd.resolution_option, dd::resolution_option_from_view);
+diff --git a/src/config.h b/src/config.h
+index 78615387..56c9a38e 100644
+--- a/src/config.h
++++ b/src/config.h
+@@ -393,6 +393,16 @@ namespace config {
+     std::vector<std::string> csrf_allowed_origins;  ///< Additional origins allowed by CSRF validation.
+   };
+ 
++  /**
++   * @brief Endpoint/source split settings (Hydra patch 0006).
++   */
++  struct split_t {
++    std::string role;  ///< `endpoint` runs the GameStream side only, `source` (from `--source`) the capture side; empty runs a whole worker.
++    std::string attach_pipe;  ///< Named pipe of the service's attach channel (endpoint).
++    std::string link;  ///< Named pipe of this source's link to its endpoint (source; from `--source <pipe>`).
++  };
++
++  extern split_t split;
+   extern video_t video;
+   extern audio_t audio;
+   extern stream_t stream;
+diff --git a/src/display_device.cpp b/src/display_device.cpp
+index bcc81bdb..8ccc3530 100644
+--- a/src/display_device.cpp
++++ b/src/display_device.cpp
+@@ -22,6 +22,7 @@
+ 
+ // local includes
+ #include "audio.h"
++#include "config.h"
+ #include "platform/common.h"
+ #include "rtsp.h"
+ 
+@@ -771,29 +772,42 @@ namespace display_device {
+     if (auto settings_manager {make_settings_manager(persistence_filepath, video_config)}) {
+       DD_DATA.sm_instance = std::make_unique<RetryScheduler<SettingsManagerInterface>>(std::move(settings_manager));
+ 
+-      const auto available_devices {DD_DATA.sm_instance->execute([](auto &settings_iface) {
+-        return settings_iface.enumAvailableDevices();
+-      })};
+-      BOOST_LOG(info) << "Currently available display devices:\n"
+-                      << toJson(available_devices);
+-
+-      // In case we have failed to revert configuration before shutting down, we should
+-      // do it now.
+-      revert_configuration_unlocked(revert_option_e::try_indefinitely);
++      // Split sources with display configuration disabled (Hydra patch 0006) only use
++      // settings_manager for map_output_name(); skip the startup CCD enumeration log and
++      // revert-scheduler pass (~550 ms per warm source spawn).
++      const bool skip_dd_startup_probe =
++        config::split.role == "source" &&
++        video_config.dd.configuration_option == config::video_t::dd_t::config_option_e::disabled;
++      if (!skip_dd_startup_probe) {
++        const auto available_devices {DD_DATA.sm_instance->execute([](auto &settings_iface) {
++          return settings_iface.enumAvailableDevices();
++        })};
++        BOOST_LOG(info) << "Currently available display devices:\n"
++                        << toJson(available_devices);
++
++        // In case we have failed to revert configuration before shutting down, we should
++        // do it now.
++        revert_configuration_unlocked(revert_option_e::try_indefinitely);
++      }
+     }
+ 
+     class deinit_t: public platf::deinit_t {
+     public:
+       ~deinit_t() override {
+         std::lock_guard lock {DD_DATA.mutex};
+-        try {
+-          // This may throw if used incorrectly. At the moment this will not happen, however
+-          // in case some unforeseen changes are made that could raise an exception,
+-          // we definitely don't want this to happen in destructor. Especially in the
+-          // deinit_t where the outcome does not really matter.
+-          revert_configuration_unlocked(revert_option_e::try_once);
+-        } catch (std::exception &err) {
+-          BOOST_LOG(fatal) << err.what();
++        const bool skip_dd_revert =
++          config::split.role == "source" &&
++          config::video.dd.configuration_option == config::video_t::dd_t::config_option_e::disabled;
++        if (!skip_dd_revert) {
++          try {
++            // This may throw if used incorrectly. At the moment this will not happen, however
++            // in case some unforeseen changes are made that could raise an exception,
++            // we definitely don't want this to happen in destructor. Especially in the
++            // deinit_t where the outcome does not really matter.
++            revert_configuration_unlocked(revert_option_e::try_once);
++          } catch (std::exception &err) {
++            BOOST_LOG(fatal) << err.what();
++          }
+         }
+ 
+         DD_DATA.sm_instance = nullptr;
+diff --git a/src/main.cpp b/src/main.cpp
+index be78f57f..215478d0 100644
+--- a/src/main.cpp
++++ b/src/main.cpp
+@@ -40,6 +40,8 @@
+ #include "main.h"
+ #include "nvhttp.h"
+ #include "process.h"
++#include "split/endpoint.h"
++#include "split/source.h"
+ #include "system_tray.h"
+ #include "upnp.h"
+ #include "video.h"
+@@ -174,6 +176,22 @@ void mainThreadLoop(const std::shared_ptr<safe::event_t<bool>> &shutdown_event)
+   BOOST_LOG(info) << "Main loop has exited"sv;
+ }
+ 
++/**
++ * @brief Stop the task pool and restore the NVIDIA settings this process changed.
++ */
++static void finish_main() {
++  task_pool.stop();
++  task_pool.join();
++
++#ifdef _WIN32
++  // Restore global NVIDIA control panel settings
++  if (nvprefs_instance.owning_undo_file() && nvprefs_instance.load()) {
++    nvprefs_instance.restore_global_profile();
++    nvprefs_instance.unload();
++  }
++#endif
++}
++
+ /**
+  * @brief Run the main application or worker loop.
+  *
+@@ -271,6 +289,18 @@ int main(int argc, char *argv[]) {
+   config::log_config_settings(config::modified_config_settings, false);
+   config::modified_config_settings.clear();
+ 
++  // `--source <pipe>` (Hydra patch 0006): a source runs a worker's start-up, then serves its link to
++  // the endpoint instead of listening.
++  if (config::sunshine.cmd.name == "source"sv) {
++    if (config::sunshine.cmd.argc < 1) {
++      BOOST_LOG(fatal) << "--source needs the link's pipe name"sv;
++      return 2;
++    }
++    config::split.role = "source"s;
++    config::split.link = config::sunshine.cmd.argv[0];
++    config::sunshine.cmd.name.clear();
++  }
++
+   if (!config::sunshine.cmd.name.empty()) {
+     auto fn = cmd_to_func.find(config::sunshine.cmd.name);
+     if (fn == std::end(cmd_to_func)) {
+@@ -287,8 +317,11 @@ int main(int argc, char *argv[]) {
+     return fn->second(argv[0], config::sunshine.cmd.argc, config::sunshine.cmd.argv);
+   }
+ 
++  // An endpoint (Hydra patch 0006) runs in session 0 with no display, GPU work or input of its own:
++  // it skips the gamepad licence query, display_device, nvprefs, platform (DXGI/audio) start-up and the
++  // tray, and only connects its attach channel.
+ #ifdef _WIN32
+-  if (config::input.gamepad_driver != config::GAMEPAD_DRIVER_VIGEMBUS) {
++  if (config::input.gamepad_driver != config::GAMEPAD_DRIVER_VIGEMBUS && !split::endpoint()) {
+     config::select_all_gamepad_drivers_if_licensed(lvh::get_license_status().license.licensed());
+   }
+ #endif
+@@ -296,14 +329,22 @@ int main(int argc, char *argv[]) {
+   // Adding guard here first as it also performs recovery after crash,
+   // otherwise people could theoretically end up without display output.
+   // It also should be destroyed before forced shutdown to expedite the cleanup.
+-  auto display_device_deinit_guard = display_device::init(platf::appdata() / "display_device.state", config::video);
+-  if (!display_device_deinit_guard) {
+-    BOOST_LOG(error) << "Display device session failed to initialize"sv;
++  std::unique_ptr<platf::deinit_t> display_device_deinit_guard;
++  if (!split::endpoint()) {
++    display_device_deinit_guard = display_device::init(platf::appdata() / "display_device.state", config::video);
++    if (!display_device_deinit_guard) {
++      BOOST_LOG(error) << "Display device session failed to initialize"sv;
++    }
+   }
+ 
+ #ifdef _WIN32
+-  // Modify relevant NVIDIA control panel settings if the system has corresponding gpu
+-  if (nvprefs_instance.load()) {
++  // Modify relevant NVIDIA control panel settings if the system has corresponding gpu.
++  // Split endpoints (Session 0, no GPU) and split sources (ephemeral per-session capture workers
++  // that spawn on demand and overlap during make-before-break swaps) skip nvprefs: loading
++  // NvAPI_DRS on every warm source spawn costs 1.0-2.5 s, contends on the single machine-wide
++  // nvprefs_undo.json file during overlapping swaps, and restores global settings on exit out
++  // from under concurrent seats. Non-split Sunshine keeps upstream behavior unchanged.
++  if (!split::endpoint() && !split::source() && nvprefs_instance.load()) {
+     // Restore global settings to the undo file left by improper termination of sunshine.exe
+     nvprefs_instance.restore_from_and_delete_undo_file_if_exists();
+     // Modify application settings for sunshine.exe
+@@ -443,9 +484,12 @@ int main(int argc, char *argv[]) {
+   // If any of the following fail, we log an error and continue event though sunshine will not function correctly.
+   // This allows access to the UI to fix configuration problems or view the logs.
+ 
+-  auto platf_deinit_guard = platf::init();
+-  if (!platf_deinit_guard) {
+-    BOOST_LOG(error) << "Platform failed to initialize"sv;
++  std::unique_ptr<platf::deinit_t> platf_deinit_guard;
++  if (!split::endpoint()) {
++    platf_deinit_guard = platf::init();
++    if (!platf_deinit_guard) {
++      BOOST_LOG(error) << "Platform failed to initialize"sv;
++    }
+   }
+ 
+   auto proc_deinit_guard = proc::init();
+@@ -454,14 +498,36 @@ int main(int argc, char *argv[]) {
+   }
+ 
+   reed_solomon_init();
+-  auto input_deinit_guard = input::init();
++  std::unique_ptr<platf::deinit_t> input_deinit_guard;
++  if (split::endpoint()) {
++    // No capture, encoder or input here. Listen only once a real source has reported what it can encode.
++    split::endpoint_init();
++    if (!split::wait_for_caps()) {
++      finish_main();
++      return lifetime::desired_exit_code;
++    }
++  } else {
++    input_deinit_guard = input::init();
+ 
+-  if (config::input.controller && input::probe_gamepads()) {
+-    BOOST_LOG(warning) << "No gamepad input is available"sv;
++    if (config::input.controller && input::probe_gamepads()) {
++      BOOST_LOG(warning) << "No gamepad input is available"sv;
++    }
++
++    if (video::probe_encoders()) {
++      BOOST_LOG(error) << "Video failed to find working encoder"sv;
++      if (split::source()) {
++        // A source that fails start-up exits without connecting (no working encoder to serve).
++        finish_main();
++        return 1;
++      }
++    }
+   }
+ 
+-  if (video::probe_encoders()) {
+-    BOOST_LOG(error) << "Video failed to find working encoder"sv;
++  if (split::source()) {
++    // A source has no listeners: it serves the link the service gave it.
++    const auto exit_code = split::source_main();
++    finish_main();
++    return exit_code;
+   }
+ 
+   if (http::init()) {
+@@ -493,6 +559,9 @@ int main(int argc, char *argv[]) {
+   std::jthread httpThread {nvhttp::start};
+   std::jthread configThread {confighttp::start};
+   std::jthread rtspThread {rtsp_stream::start};
++  if (split::endpoint()) {
++    split::endpoint_listening();
++  }
+ 
+ #ifdef _WIN32
+   // If we're using the default port and GameStream is enabled, warn the user
+@@ -502,7 +571,7 @@ int main(int argc, char *argv[]) {
+   }
+ #endif
+ 
+-  if (tray_is_enabled && config::sunshine.system_tray) {
++  if (tray_is_enabled && config::sunshine.system_tray && !split::endpoint()) {
+     BOOST_LOG(info) << "Starting system tray"sv;
+ #ifdef _WIN32
+     system_tray::prepare_tray_virtualhid_license();
+@@ -524,16 +593,6 @@ int main(int argc, char *argv[]) {
+   configThread.join();
+   rtspThread.join();
+ 
+-  task_pool.stop();
+-  task_pool.join();
+-
+-#ifdef _WIN32
+-  // Restore global NVIDIA control panel settings
+-  if (nvprefs_instance.owning_undo_file() && nvprefs_instance.load()) {
+-    nvprefs_instance.restore_global_profile();
+-    nvprefs_instance.unload();
+-  }
+-#endif
+-
++  finish_main();
+   return lifetime::desired_exit_code;
+ }
+diff --git a/src/nvhttp.cpp b/src/nvhttp.cpp
+index 0fa7c627..41e1d39c 100644
+--- a/src/nvhttp.cpp
++++ b/src/nvhttp.cpp
+@@ -34,6 +34,7 @@
+ #include "platform/common.h"
+ #include "process.h"
+ #include "rtsp.h"
++#include "split/endpoint.h"
+ #include "system_tray.h"
+ #include "utility.h"
+ #include "uuid.h"
+@@ -1377,7 +1378,10 @@ namespace nvhttp {
+     host_audio = util::from_view(get_arg(args, "localAudioPlayMode"));
+     auto launch_session = make_launch_session(host_audio, args);
+ 
+-    if (rtsp_stream::session_count() == 0) {
++    if (rtsp_stream::session_count() == 0 && split::endpoint()) {
++      // An endpoint has no display or encoder of its own: the attached source's HELLO already set the
++      // capabilities, and the source probes its own encoder when it starts.
++    } else if (rtsp_stream::session_count() == 0) {
+       // The display should be restored in case something fails as there are no other sessions.
+       revert_display_configuration = true;
+ 
+@@ -1493,7 +1497,9 @@ namespace nvhttp {
+     }
+     const auto launch_session = make_launch_session(host_audio, args);
+ 
+-    if (no_active_sessions) {
++    if (no_active_sessions && split::endpoint()) {
++      // As for launch: the source owns display and encoder.
++    } else if (no_active_sessions) {
+       // We want to prepare display only if there are no active sessions at
+       // the moment. This should be done before probing encoders as it could
+       // change the active displays.
+@@ -1790,8 +1796,11 @@ namespace nvhttp {
+       resume(host_audio, resp, req);
+     };
+     https_server.resource["^/cancel$"]["GET"] = cancel;
+-    https_server.resource["^/api/hydra/retarget$"]["POST"] = hydra_retarget;
+-    https_server.resource["^/api/hydra/retarget/cross-adapter$"]["POST"] = hydra_retarget;
++    if (!split::endpoint()) {
++      // An endpoint captures nothing; its source is retargeted over the attach channel (RETARGET).
++      https_server.resource["^/api/hydra/retarget$"]["POST"] = hydra_retarget;
++      https_server.resource["^/api/hydra/retarget/cross-adapter$"]["POST"] = hydra_retarget;
++    }
+ 
+     https_server.config.reuse_address = true;
+     https_server.config.address = net::get_bind_address(address_family);
+diff --git a/src/platform/windows/display_base.cpp b/src/platform/windows/display_base.cpp
+index 9d035abf..c64a2989 100644
+--- a/src/platform/windows/display_base.cpp
++++ b/src/platform/windows/display_base.cpp
+@@ -370,7 +370,14 @@ namespace platf::dxgi {
+    * @return True when Desktop Duplication can capture the requested output, or during
+    *         enumeration when an attached output transiently returns `E_ACCESSDENIED`.
+    */
+-  bool test_dxgi_duplication(adapter_t &adapter, output_t &output, bool enumeration_only) {
++  bool test_dxgi_duplication(
++    adapter_t &adapter,
++    output_t &output,
++    bool enumeration_only,
++    device_t *out_device = nullptr,
++    D3D_FEATURE_LEVEL *out_feature_level = nullptr,
++    device_ctx_t *out_device_ctx = nullptr
++  ) {
+     D3D_FEATURE_LEVEL featureLevels[] {
+       D3D_FEATURE_LEVEL_11_1,
+       D3D_FEATURE_LEVEL_11_0,
+@@ -382,6 +389,8 @@ namespace platf::dxgi {
+     };
+ 
+     device_t device;
++    D3D_FEATURE_LEVEL created_level = D3D_FEATURE_LEVEL_11_0;
++    device_ctx_t created_ctx;
+     auto status = D3D11CreateDevice(
+       adapter.get(),
+       D3D_DRIVER_TYPE_UNKNOWN,
+@@ -391,8 +400,8 @@ namespace platf::dxgi {
+       sizeof(featureLevels) / sizeof(D3D_FEATURE_LEVEL),
+       D3D11_SDK_VERSION,
+       &device,
+-      nullptr,
+-      nullptr
++      out_feature_level ? &created_level : nullptr,
++      out_device_ctx ? &created_ctx : nullptr
+     );
+     if (FAILED(status)) {
+       BOOST_LOG(error) << "Failed to create D3D11 device for DD test [0x"sv << util::hex(status).to_string_view() << ']';
+@@ -422,6 +431,16 @@ namespace platf::dxgi {
+         if (FAILED(status)) {
+           BOOST_LOG(debug) << "DuplicateOutput() test returned E_ACCESSDENIED during enumeration; keeping output for capture retry"sv;
+         }
++        dup.reset();
++        if (out_device) {
++          *out_device = std::move(device);
++        }
++        if (out_feature_level) {
++          *out_feature_level = created_level;
++        }
++        if (out_device_ctx) {
++          *out_device_ctx = std::move(created_ctx);
++        }
+         return true;
+       }
+ 
+@@ -516,7 +535,7 @@ namespace platf::dxgi {
+             continue;
+           }
+ 
+-          if (desc.AttachedToDesktop && test_dxgi_duplication(adapter_tmp, output_tmp, false)) {
++          if (desc.AttachedToDesktop && test_dxgi_duplication(adapter_tmp, output_tmp, false, std::addressof(device), &feature_level, std::addressof(device_ctx))) {
+             output = std::move(output_tmp);
+ 
+             offset_x = desc.DesktopCoordinates.left;
+@@ -564,41 +583,43 @@ namespace platf::dxgi {
+       return -1;
+     }
+ 
+-    D3D_FEATURE_LEVEL featureLevels[] {
+-      D3D_FEATURE_LEVEL_11_1,
+-      D3D_FEATURE_LEVEL_11_0,
+-      D3D_FEATURE_LEVEL_10_1,
+-      D3D_FEATURE_LEVEL_10_0,
+-      D3D_FEATURE_LEVEL_9_3,
+-      D3D_FEATURE_LEVEL_9_2,
+-      D3D_FEATURE_LEVEL_9_1
+-    };
+-
+-    status = adapter->QueryInterface(IID_IDXGIAdapter, (void **) &adapter_p);
+-    if (FAILED(status)) {
+-      BOOST_LOG(error) << "Failed to query IDXGIAdapter interface"sv;
+-      return -1;
+-    }
+-
+-    status = D3D11CreateDevice(
+-      adapter_p,
+-      D3D_DRIVER_TYPE_UNKNOWN,
+-      nullptr,
+-      D3D11_CREATE_DEVICE_FLAGS,
+-      featureLevels,
+-      sizeof(featureLevels) / sizeof(D3D_FEATURE_LEVEL),
+-      D3D11_SDK_VERSION,
+-      &device,
+-      &feature_level,
+-      &device_ctx
+-    );
++    if (!device || !device_ctx) {
++      D3D_FEATURE_LEVEL featureLevels[] {
++        D3D_FEATURE_LEVEL_11_1,
++        D3D_FEATURE_LEVEL_11_0,
++        D3D_FEATURE_LEVEL_10_1,
++        D3D_FEATURE_LEVEL_10_0,
++        D3D_FEATURE_LEVEL_9_3,
++        D3D_FEATURE_LEVEL_9_2,
++        D3D_FEATURE_LEVEL_9_1
++      };
++
++      status = adapter->QueryInterface(IID_IDXGIAdapter, (void **) &adapter_p);
++      if (FAILED(status)) {
++        BOOST_LOG(error) << "Failed to query IDXGIAdapter interface"sv;
++        return -1;
++      }
+ 
+-    adapter_p->Release();
++      status = D3D11CreateDevice(
++        adapter_p,
++        D3D_DRIVER_TYPE_UNKNOWN,
++        nullptr,
++        D3D11_CREATE_DEVICE_FLAGS,
++        featureLevels,
++        sizeof(featureLevels) / sizeof(D3D_FEATURE_LEVEL),
++        D3D11_SDK_VERSION,
++        &device,
++        &feature_level,
++        &device_ctx
++      );
++
++      adapter_p->Release();
+ 
+-    if (FAILED(status)) {
+-      BOOST_LOG(error) << "Failed to create D3D11 device [0x"sv << util::hex(status).to_string_view() << ']';
++      if (FAILED(status)) {
++        BOOST_LOG(error) << "Failed to create D3D11 device [0x"sv << util::hex(status).to_string_view() << ']';
+ 
+-      return -1;
++        return -1;
++      }
+     }
+ 
+     DXGI_ADAPTER_DESC adapter_desc;
+@@ -1115,8 +1136,13 @@ namespace platf {
+           << "    Resolution        : "sv << width << 'x' << height << std::endl
+           << std::endl;
+ 
+-        // Don't include the display in the list if we can't actually capture it
+-        if (desc.AttachedToDesktop && dxgi::test_dxgi_duplication(adapter, output, true)) {
++        // Don't include the display in the list if we can't actually capture it.
++        // For split::source (Hydra patch 0006), display_base_t::init() immediately validates
++        // Desktop Duplication on the single configured output and reuses the created D3D11
++        // device; probing every attached output here creates and discards throwaway D3D11
++        // devices (~0.6-1.2 s) right inside the swap gap.
++        const bool is_split_source = config::split.role == "source"sv;
++        if (desc.AttachedToDesktop && (is_split_source || dxgi::test_dxgi_duplication(adapter, output, true))) {
+           display_names.emplace_back(std::move(device_name));
+         }
+       }
+diff --git a/src/platform/windows/misc.cpp b/src/platform/windows/misc.cpp
+index a03f56d3..faea12c7 100644
+--- a/src/platform/windows/misc.cpp
++++ b/src/platform/windows/misc.cpp
+@@ -45,6 +45,7 @@
+ // local includes
+ #include "misc.h"
+ #include "nvprefs/nvprefs_interface.h"
++#include "src/config.h"
+ #include "src/entry_handler.h"
+ #include "src/globals.h"
+ #include "src/logging.h"
+@@ -1139,6 +1140,8 @@ namespace platf {
+   }
+ 
+   void streaming_will_start() {
++    const bool is_endpoint = config::split.role == "endpoint"sv;
++
+     static std::once_flag load_wlanapi_once_flag;
+     std::call_once(load_wlanapi_once_flag, []() {
+       // wlanapi.dll is not installed by default on Windows Server, so we load it dynamically
+@@ -1168,8 +1171,10 @@ namespace platf {
+       }
+     });
+ 
+-    // Enable MMCSS scheduling for DWM
+-    DwmEnableMMCSS(true);
++    // Enable MMCSS scheduling for DWM (Session-0 split endpoint has no DWM; source owns it)
++    if (!is_endpoint) {
++      DwmEnableMMCSS(true);
++    }
+ 
+     // Reduce timer period to 0.5ms
+     if (nt_set_timer_resolution_max()) {
+@@ -1183,8 +1188,11 @@ namespace platf {
+     // Promote ourselves to high priority class
+     SetPriorityClass(GetCurrentProcess(), HIGH_PRIORITY_CLASS);
+ 
+-    // Modify NVIDIA control panel settings again, in case they have been changed externally since sunshine launch
+-    if (nvprefs_instance.load()) {
++    // Modify NVIDIA control panel settings again, in case they have been changed externally since sunshine launch.
++    // Split sources are launched on demand right before START and already ran nvprefs in main();
++    // skipping the redundant reload here avoids ~300 ms latency and undo-file contention on overlapping swaps.
++    const bool is_source = config::split.role == "source"sv;
++    if (!is_endpoint && !is_source && nvprefs_instance.load()) {
+       if (!nvprefs_instance.owning_undo_file()) {
+         nvprefs_instance.restore_from_and_delete_undo_file_if_exists();
+       }
+@@ -1223,7 +1231,9 @@ namespace platf {
+         }
+       }
+     }
+-    enable_mouse_keys();
++    if (!is_endpoint) {
++      enable_mouse_keys();
++    }
+   }
+ 
+   void enable_mouse_keys() {
+@@ -1256,6 +1266,8 @@ namespace platf {
+   }
+ 
+   void streaming_will_stop() {
++    const bool is_endpoint = config::split.role == "endpoint"sv;
++
+     // Demote ourselves back to normal priority class
+     SetPriorityClass(GetCurrentProcess(), NORMAL_PRIORITY_CLASS);
+ 
+@@ -1270,7 +1282,9 @@ namespace platf {
+     }
+ 
+     // Disable MMCSS scheduling for DWM
+-    DwmEnableMMCSS(false);
++    if (!is_endpoint) {
++      DwmEnableMMCSS(false);
++    }
+ 
+     // Closing our WLAN client handle will undo our optimizations
+     if (wlan_handle != nullptr) {
+diff --git a/src/split/endpoint.cpp b/src/split/endpoint.cpp
+new file mode 100644
+index 00000000..9bca94f5
+--- /dev/null
++++ b/src/split/endpoint.cpp
+@@ -0,0 +1,628 @@
++/**
++ * @file src/split/endpoint.cpp
++ * @brief Endpoint role: attach channel, source links, frame renumbering and back-channel routing.
++ */
++// standard includes
++#include <chrono>
++#include <condition_variable>
++#include <map>
++#include <memory>
++#include <mutex>
++#include <optional>
++#include <thread>
++
++// platform includes
++// winsock2.h must come before windows.h
++#include <winsock2.h>
++#include <windows.h>
++
++// lib includes
++#include <moonlight-common-c/src/Input.h>
++
++// local includes
++#include "endpoint.h"
++#include "handoff.h"
++#include "src/config.h"
++#include "src/globals.h"
++#include "src/logging.h"
++#include "src/platform/windows/utf_utils.h"
++#include "src/utility.h"
++#include "src/video.h"
++#include "wire.h"
++
++using namespace std::literals;
++
++namespace split {
++  namespace {
++    using wire::msg_e;
++    using steady = std::chrono::steady_clock;
++
++    /**
++     * @brief One attached source.
++     *
++     * The frame counter belongs to the endpoint, not to the attachment: the client rejects any frame
++     * number behind the last one it accepted, and a source starts counting from its own 1 at every
++     * START. So each run maps its source's numbers onto the endpoint's with an offset fixed at the
++     * run's first IDR. Before that IDR nothing from or to the source reaches the client's path:
++     * frames before it would be undecodable, and input before it would act on a picture the user has
++     * not seen.
++     */
++    struct attachment_t {
++      std::uint64_t epoch;
++      std::shared_ptr<wire::link_t> link;
++      bool hello = false;  ///< the source reported caps
++      bool started = false;  ///< START sent for the live session
++      std::uint32_t run = 0;  ///< the START its frames must carry
++      bool delivering = false;  ///< first IDR of the run seen; frames and input flow
++      std::int64_t offset = 0;  ///< endpoint frame = source frame + offset
++      std::int64_t base = 0;  ///< first endpoint frame of this run
++      std::optional<video::hdr_info_raw_t> pending_hdr;  ///< HDR metadata received while warming as pending
++    };
++
++    struct live_t {
++      void *channel_data;
++      safe::mail_t mail;
++      wire::start_t start;
++      std::function<void()> stop;
++    };
++
++    /**
++     * @brief What a new source needs to recreate the client's pads.
++     *
++     * A source creates a virtual pad when it sees the pad's arrival and a state packet. A pad that
++     * arrived under an earlier source sends neither again, so the endpoint keeps the last of each per
++     * pad and replays them to every new source when its picture starts. The replayed state is neutral
++     * (no buttons, triggers or sticks): nothing held carries into the new session, and the client's
++     * next packet sets the real state.
++     */
++    struct controllers_t {
++      std::optional<std::vector<std::uint8_t>> haptics;
++      std::map<std::uint8_t, std::vector<std::uint8_t>> arrival;
++      std::map<std::uint8_t, std::vector<std::uint8_t>> state;
++
++      void note(const std::vector<std::uint8_t> &packet) {
++        if (packet.size() < sizeof(NV_INPUT_HEADER)) {
++          return;
++        }
++        auto magic = util::endian::little(((const NV_INPUT_HEADER *) packet.data())->magic);
++        if (magic == ENABLE_HAPTICS_MAGIC) {
++          haptics = packet;
++        } else if (magic == SS_CONTROLLER_ARRIVAL_MAGIC && packet.size() >= sizeof(SS_CONTROLLER_ARRIVAL_PACKET)) {
++          arrival[((const SS_CONTROLLER_ARRIVAL_PACKET *) packet.data())->controllerNumber] = packet;
++        } else if (magic == MULTI_CONTROLLER_MAGIC_GEN5 && packet.size() >= sizeof(NV_MULTI_CONTROLLER_PACKET)) {
++          auto p = (const NV_MULTI_CONTROLLER_PACKET *) packet.data();
++          auto n = (std::uint8_t) util::endian::little(p->controllerNumber);
++          auto mask = (std::uint16_t) util::endian::little(p->activeGamepadMask);
++          if (mask & (1u << n)) {
++            state[n] = packet;
++          } else {
++            // The pad left; a new source must not recreate it.
++            state.erase(n);
++            arrival.erase(n);
++          }
++        }
++      }
++
++      void replay(wire::link_t &link) const {
++        if (haptics) {
++          link.send(msg_e::INPUT, *haptics);
++        }
++        for (auto &[_, packet] : arrival) {
++          link.send(msg_e::INPUT, packet);
++        }
++        for (auto &[_, packet] : state) {
++          auto neutral = packet;
++          auto p = (NV_MULTI_CONTROLLER_PACKET *) neutral.data();
++          p->buttonFlags = 0;
++          p->buttonFlags2 = 0;
++          p->leftTrigger = 0;
++          p->rightTrigger = 0;
++          p->leftStickX = 0;
++          p->leftStickY = 0;
++          p->rightStickX = 0;
++          p->rightStickY = 0;
++          link.send(msg_e::INPUT, neutral);
++        }
++      }
++    };
++
++    std::mutex lock;
++    std::condition_variable cv;  ///< caps_known and ended
++    bool caps_known = false;
++    bool ended = false;
++    bool listening = false;
++    std::shared_ptr<wire::link_t> channel;  ///< the attach channel; null while disconnected
++    handoff_slots_t<attachment_t> slots;
++    std::optional<live_t> live;
++    controllers_t controllers;
++    std::int64_t next_frame = 1;  ///< the next endpoint frame number; carries across attachments
++    std::uint32_t next_run = 1;
++    steady::time_point last_frame_at;  ///< the last delivered frame (or the session start): the swap gap
++
++    /// To the service; dropped while the attach channel is down (STATE on reconnect says the rest).
++    void notify(msg_e type, const std::vector<std::uint8_t> &payload = {}) {
++      if (channel) {
++        channel->send(type, payload);
++      }
++    }
++
++    void send_state() {
++      std::vector<std::uint8_t> payload(10);
++      std::uint64_t epoch = slots.reported_epoch();
++      std::memcpy(payload.data(), &epoch, sizeof(epoch));
++      payload[8] = live ? 1 : 0;
++      payload[9] = listening ? 1 : 0;
++      notify(msg_e::STATE, payload);
++    }
++
++    std::vector<std::uint8_t> epoch_payload(std::uint64_t epoch) {
++      std::vector<std::uint8_t> payload(sizeof(epoch));
++      std::memcpy(payload.data(), &epoch, sizeof(epoch));
++      return payload;
++    }
++
++    void apply_caps(const wire::caps_t &caps) {
++      video::active_hevc_mode = caps.active_hevc_mode;
++      video::active_av1_mode = caps.active_av1_mode;
++      video::last_encoder_probe_supported_ref_frames_invalidation = caps.ref_frames_invalidation;
++      for (int x = 0; x < 3; ++x) {
++        video::last_encoder_probe_supported_yuv444_for_codec[x] = caps.yuv444[x];
++      }
++    }
++
++    /// Start the live session on the attachment, once both exist and the source has said HELLO.
++    void start_if_ready(attachment_t &a) {
++      if (!live || !a.hello || a.started) {
++        return;
++      }
++      a.started = true;
++      a.delivering = false;
++      a.run = next_run++;
++      auto start = live->start;
++      start.run = a.run;
++      a.link->send(msg_e::START, wire::encode(start));
++      auto &v = start.video;
++      BOOST_LOG(info) << "split: source "sv << a.epoch << " start "sv << v.width << 'x' << v.height << '@' << v.framerate
++                      << " format="sv << v.videoFormat << " dynamic_range="sv << v.dynamicRange << " chroma="sv << v.chromaSamplingType;
++    }
++
++    /**
++     * @brief Stop the source's work and end its link. The caller holds the lock and has unset `current`.
++     *
++     * STOP is delivered before the link ends, so the source releases what it holds in its session.
++     * The attachment's reader keeps draining the link until the source closes its end.
++     */
++    void release(std::shared_ptr<attachment_t> a, std::string_view why) {
++      if (!a) {
++        return;
++      }
++      a->link->send(msg_e::STOP);
++      a->link->finish();
++      BOOST_LOG(info) << "split: source "sv << a->epoch << " released ("sv << why << ')';
++    }
++
++    void on_video(attachment_t &a, const std::vector<std::uint8_t> &payload) {
++      auto hdr = wire::pod_prefix<wire::video_hdr_t>(payload);
++      if (!hdr || !live || !a.started || hdr->run != a.run) {
++        return;
++      }
++      auto now = steady::now();
++      if (!a.delivering) {
++        if (!hdr->is_idr) {
++          return;
++        }
++        a.delivering = true;
++        a.offset = next_frame - hdr->frame_index;
++        a.base = next_frame;
++        auto gap = std::chrono::duration_cast<std::chrono::milliseconds>(now - last_frame_at);
++        BOOST_LOG(info) << "split: source "sv << a.epoch << " streaming frame="sv << next_frame << " source_frame="sv << hdr->frame_index
++                        << " gap_ms="sv << gap.count();
++        notify(msg_e::SOURCE_STREAMING, epoch_payload(a.epoch));
++        if (a.pending_hdr) {
++          live->mail->event<video::hdr_info_t>(mail::hdr)->raise(std::make_unique<video::hdr_info_raw_t>(*a.pending_hdr));
++          a.pending_hdr.reset();
++        }
++        // Pads first, before any live input can reach this source.
++        controllers.replay(*a.link);
++      }
++      auto frame = hdr->frame_index + a.offset;
++      if (frame < next_frame) {
++        return;
++      }
++      next_frame = frame + 1;
++      last_frame_at = now;
++
++      std::vector<std::uint8_t> bytes(payload.begin() + sizeof(wire::video_hdr_t), payload.end());
++      auto packet = std::make_unique<video::packet_raw_generic>(std::move(bytes), frame, hdr->is_idr != 0);
++      packet->channel_data = live->channel_data;
++      packet->after_ref_frame_invalidation = hdr->after_ref_frame_invalidation != 0;
++      if (hdr->timestamp_ticks) {
++        packet->frame_timestamp = steady::time_point {steady::duration {hdr->timestamp_ticks}};
++      }
++      mail::man->queue<video::packet_t>(mail::video_packets)->raise(std::move(packet));
++    }
++
++    void on_audio(attachment_t &a, const std::vector<std::uint8_t> &payload) {
++      auto run = wire::pod_prefix<std::uint32_t>(payload);
++      // Sound switches with the picture.
++      if (!run || !live || !a.delivering || *run != a.run) {
++        return;
++      }
++      audio::buffer_t buffer {payload.size() - sizeof(std::uint32_t)};
++      std::copy(payload.begin() + sizeof(std::uint32_t), payload.end(), std::begin(buffer));
++      mail::man->queue<audio::packet_t>(mail::audio_packets)->raise(live->channel_data, std::move(buffer));
++    }
++
++    void read_source(std::shared_ptr<attachment_t> a) {
++      std::string reason = "link closed";
++      unsigned long connect_error = 0;
++      // The service hands over a connected link; an unconnected one waits here for its source.
++      if (!a->link->accept(&connect_error)) {
++        reason = "link not connected ("s + std::to_string(connect_error) + ')';
++      } else {
++        while (auto frame = a->link->recv()) {
++          std::lock_guard lg {lock};
++          const bool is_current = slots.is_current(a);
++          const bool is_pending = slots.is_pending(a);
++          if (!is_current && !is_pending) {
++            // Released: drain until the source closes its end, so it never blocks writing.
++            continue;
++          }
++          switch (frame->type) {
++            case msg_e::HELLO:
++              if (auto caps = wire::pod<wire::caps_t>(frame->payload)) {
++                a->hello = true;
++                apply_caps(*caps);
++                caps_known = true;
++                cv.notify_all();
++                BOOST_LOG(info) << "split: source "sv << a->epoch << " hello hevc="sv << caps->active_hevc_mode << " av1="sv << caps->active_av1_mode
++                                << " rfi="sv << (int) caps->ref_frames_invalidation << " yuv444="sv << (int) caps->yuv444[0] << ','
++                                << (int) caps->yuv444[1] << ',' << (int) caps->yuv444[2];
++                start_if_ready(*a);
++              }
++              break;
++            case msg_e::VIDEO:
++              if (is_pending) {
++                auto hdr = wire::pod_prefix<wire::video_hdr_t>(frame->payload);
++                if (!hdr || !live || !a->started || hdr->run != a->run || !hdr->is_idr) {
++                  break;
++                }
++                // First IDR from the warming replacement source: atomically promote it to current
++                // and release the superseded source so same-seat transitions have ~1-frame gap.
++                release(slots.promote_pending(a), "handoff");
++              }
++              on_video(*a, frame->payload);
++              break;
++            case msg_e::AUDIO:
++              if (is_current) {
++                on_audio(*a, frame->payload);
++              }
++              break;
++            case msg_e::HDR:
++              if (auto hdr = wire::pod<video::hdr_info_raw_t>(frame->payload); hdr && live && a->started) {
++                if (is_current) {
++                  live->mail->event<video::hdr_info_t>(mail::hdr)->raise(std::make_unique<video::hdr_info_raw_t>(*hdr));
++                } else {
++                  a->pending_hdr = *hdr;
++                }
++              }
++              break;
++            case msg_e::FEEDBACK:
++              if (is_current) {
++                if (auto msg = wire::pod<platf::gamepad_feedback_msg_t>(frame->payload); msg && live && a->started) {
++                  live->mail->queue<platf::gamepad_feedback_msg_t>(mail::gamepad_feedback)->raise(*msg);
++                }
++              }
++              break;
++            case msg_e::STOPPED: {
++              reason.assign(frame->payload.begin(), frame->payload.end());
++              // Release it; the drain above runs until the source closes its end.
++              const auto drop = slots.drop(a);
++              release(a, "stopped");
++              BOOST_LOG(info) << "split: "sv << (drop.was_pending ? "pending source "sv : "source "sv) << a->epoch << " lost: "sv << reason;
++              if (drop.was_pending || !drop.promoted_pending) {
++                notify(msg_e::SOURCE_LOST, wire::u64_and_text(a->epoch, reason));
++              }
++              break;
++            }
++            default:
++              BOOST_LOG(warning) << "split: unexpected message from source "sv << (std::uint32_t) frame->type;
++          }
++        }
++      }
++      std::lock_guard lg {lock};
++      const auto drop = slots.drop(a);
++      if (!drop.matched) {
++        return;
++      }
++      // The client's session stays up with its control channel alive; the service attaches the next
++      // source. What the client shows meanwhile is the last frame it decoded.
++      release(a, "lost");
++      BOOST_LOG(info) << "split: "sv << (drop.was_pending ? "pending source "sv : "source "sv) << a->epoch << " lost: "sv << reason;
++      if (drop.was_pending || !drop.promoted_pending) {
++        notify(msg_e::SOURCE_LOST, wire::u64_and_text(a->epoch, reason));
++      }
++    }
++
++    void attach(std::uint64_t handle_value, std::uint64_t epoch) {
++      auto h = (HANDLE) (std::uintptr_t) handle_value;
++      DWORD flags = 0;
++      // Never close a handle we did not verify: a wrong value may name another object of ours.
++      if (epoch == 0 || GetFileType(h) != FILE_TYPE_PIPE || !GetNamedPipeInfo(h, &flags, nullptr, nullptr, nullptr) || !(flags & PIPE_SERVER_END)) {
++        BOOST_LOG(error) << "split: attach "sv << epoch << " refused: not a pipe server end"sv;
++        std::lock_guard lg {lock};
++        notify(msg_e::SOURCE_LOST, wire::u64_and_text(epoch, "invalid source link handle"sv));
++        return;
++      }
++      auto a = std::make_shared<attachment_t>();
++      a->epoch = epoch;
++      a->link = std::make_shared<wire::link_t>(h, true);
++      std::lock_guard lg {lock};
++      const bool hold_current = live.has_value() && slots.current && slots.current->delivering;
++      const auto prev_epoch = slots.current ? slots.current->epoch : 0;
++      auto [old_pending, old_current] = slots.attach(a, hold_current);
++      release(std::move(old_pending), "attach");
++      release(std::move(old_current), "attach");
++      if (hold_current) {
++        BOOST_LOG(info) << "split: source "sv << epoch << " attached (handoff pending over "sv << prev_epoch << ')';
++      } else {
++        BOOST_LOG(info) << "split: source "sv << epoch << " attached"sv;
++      }
++      std::thread {read_source, a}.detach();
++    }
++
++    void detach(std::uint64_t epoch) {
++      std::lock_guard lg {lock};
++      if (auto detached = slots.detach_by_epoch(epoch)) {
++        release(std::move(detached), "detach");
++      }
++    }
++
++    void retarget(std::uint64_t epoch, const wire::target_t &target) {
++      std::lock_guard lg {lock};
++      auto target_slot = slots.find_by_epoch(epoch);
++      if (!target_slot) {
++        BOOST_LOG(info) << "split: retarget for source "sv << epoch << " ignored: not current"sv;
++        return;
++      }
++      BOOST_LOG(info) << "split: retarget source "sv << epoch << " output="sv << target.output_name << " adapter="sv << target.adapter_name;
++      target_slot->link->send(msg_e::RETARGET_SOURCE, wire::encode(target));
++    }
++
++    void end_endpoint(std::string_view reason) {
++      BOOST_LOG(info) << "split: endpoint ending: "sv << reason;
++      {
++        std::lock_guard lg {lock};
++        ended = true;
++        cv.notify_all();
++        auto [old_pending, old_current] = slots.clear_all();
++        release(std::move(old_pending), "end");
++        release(std::move(old_current), "end");
++        // Under the lock: the session's video thread clears `live` (session_ended) under it before the
++        // session can be freed, so the session is alive here. stop() only raises its shutdown event.
++        if (live) {
++          live->stop();
++        }
++      }
++      mail::man->event<bool>(mail::shutdown)->raise(true);
++    }
++
++    /// @return true when the attach channel's server runs as LocalSystem (the Hydra service).
++    bool server_is_local_system(HANDLE pipe) {
++      ULONG pid = 0;
++      if (!GetNamedPipeServerProcessId(pipe, &pid)) {
++        return false;
++      }
++      auto process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
++      if (!process) {
++        return false;
++      }
++      bool system = false;
++      HANDLE token = nullptr;
++      if (OpenProcessToken(process, TOKEN_QUERY, &token)) {
++        std::uint8_t buffer[256];
++        DWORD size = 0;
++        if (GetTokenInformation(token, TokenUser, buffer, sizeof(buffer), &size)) {
++          system = IsWellKnownSid(((TOKEN_USER *) buffer)->User.Sid, WinLocalSystemSid);
++        }
++        CloseHandle(token);
++      }
++      CloseHandle(process);
++      return system;
++    }
++
++    /// One attach-channel connection: handle the service's messages until it breaks.
++    /// @return the END reason, or nullopt when the channel broke.
++    std::optional<std::string> serve(wire::link_t &ch) {
++      while (auto frame = ch.recv()) {
++        const auto &p = frame->payload;
++        switch (frame->type) {
++          case msg_e::ATTACH:
++            if (p.size() == 16) {
++              std::uint64_t v[2];
++              std::memcpy(v, p.data(), sizeof(v));
++              attach(v[0], v[1]);
++            }
++            break;
++          case msg_e::DETACH:
++            if (auto epoch = wire::pod<std::uint64_t>(p)) {
++              detach(*epoch);
++            }
++            break;
++          case msg_e::RETARGET:
++            if (auto epoch = wire::pod_prefix<std::uint64_t>(p)) {
++              if (auto target = wire::decode_target(p.data() + 8, p.size() - 8)) {
++                retarget(*epoch, *target);
++              }
++            }
++            break;
++          case msg_e::END:
++            return std::string(p.begin(), p.end());
++          default:
++            BOOST_LOG(warning) << "split: unexpected message from the service "sv << (std::uint32_t) frame->type;
++        }
++      }
++      return std::nullopt;
++    }
++
++    /// The attach channel for the life of the process: losing it (service restart) ends nothing.
++    void attach_loop() {
++      auto name = utf_utils::from_utf8(config::split.attach_pipe);
++      bool refused_logged = false;
++      while (true) {
++        {
++          std::lock_guard lg {lock};
++          if (ended) {
++            return;
++          }
++        }
++        auto h = CreateFileW(name.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, nullptr);
++        if (h == INVALID_HANDLE_VALUE) {
++          std::this_thread::sleep_for(250ms);
++          continue;
++        }
++        if (!server_is_local_system(h)) {
++          if (!refused_logged) {
++            BOOST_LOG(error) << "split: attach channel server is not LocalSystem; ignoring"sv;
++            refused_logged = true;
++          }
++          CloseHandle(h);
++          std::this_thread::sleep_for(250ms);
++          continue;
++        }
++        refused_logged = false;
++        auto ch = std::make_shared<wire::link_t>(h, false);
++        {
++          std::lock_guard lg {lock};
++          channel = ch;
++          send_state();
++        }
++        BOOST_LOG(info) << "split: endpoint attach channel connected"sv;
++        auto end_reason = serve(*ch);
++        auto err = GetLastError();
++        {
++          std::lock_guard lg {lock};
++          channel.reset();
++        }
++        if (end_reason) {
++          end_endpoint(*end_reason);
++          return;
++        }
++        BOOST_LOG(warning) << "split: endpoint attach channel lost: "sv << err << "; reconnecting"sv;
++        ch.reset();
++        std::this_thread::sleep_for(250ms);
++      }
++    }
++
++  }  // namespace
++
++  bool endpoint() {
++    return config::split.role == "endpoint"sv;
++  }
++
++  bool source() {
++    return config::split.role == "source"sv;
++  }
++
++  void endpoint_init() {
++    std::thread {attach_loop}.detach();
++  }
++
++  bool wait_for_caps() {
++    auto shutdown = mail::man->event<bool>(mail::shutdown);
++    std::unique_lock ul {lock};
++    while (!caps_known && !ended) {
++      cv.wait_for(ul, 200ms);
++      if (shutdown->peek()) {
++        return false;
++      }
++    }
++    return !ended;
++  }
++
++  void endpoint_listening() {
++    std::lock_guard lg {lock};
++    listening = true;
++    send_state();
++  }
++
++  void session_started(void *channel_data, safe::mail_t mail, const stream::config_t &config, const std::string &input_session_id, std::function<void()> stop) {
++    wire::start_t start {
++      0,
++      config.monitor,
++      config.audio.packetDuration,
++      config.audio.channels,
++      config.audio.mask,
++      config.audio.customStreamParams,
++      (std::uint32_t) config.audio.flags.to_ulong(),
++      input_session_id,
++    };
++    std::lock_guard lg {lock};
++    if (live) {
++      BOOST_LOG(warning) << "split: a second client session started; the newer one gets the source"sv;
++    }
++    live = live_t {channel_data, std::move(mail), std::move(start), std::move(stop)};
++    controllers = {};
++    // A new connection numbers its frames from 1, as a whole worker does.
++    next_frame = 1;
++    last_frame_at = steady::now();
++    release(slots.promote_pending_if_any(), "session");
++    if (slots.current) {
++      slots.current->started = false;
++      slots.current->delivering = false;
++      slots.current->pending_hdr.reset();
++      start_if_ready(*slots.current);
++    }
++    notify(msg_e::SESSION_STARTED);
++  }
++
++  void session_ended(void *channel_data) {
++    std::lock_guard lg {lock};
++    if (!live || live->channel_data != channel_data) {
++      return;
++    }
++    live.reset();
++    release(slots.promote_pending_if_any(), "session");
++    if (slots.current && slots.current->started) {
++      // The source stays attached and warm for the next session; it only stops capturing.
++      slots.current->link->send(msg_e::STOP);
++      slots.current->started = false;
++      slots.current->delivering = false;
++      slots.current->pending_hdr.reset();
++    }
++    notify(msg_e::SESSION_ENDED);
++  }
++
++  void on_idr(void *channel_data) {
++    std::lock_guard lg {lock};
++    if (live && live->channel_data == channel_data && slots.current && slots.current->started) {
++      slots.current->link->send(msg_e::IDR);
++    }
++  }
++
++  void on_rfi(void *channel_data, std::int64_t first, std::int64_t last) {
++    std::lock_guard lg {lock};
++    if (!live || live->channel_data != channel_data || !slots.current || !slots.current->started) {
++      return;
++    }
++    if (!slots.current->delivering || first < slots.current->base) {
++      // The client names frames an earlier source produced; this source cannot invalidate them.
++      BOOST_LOG(info) << "split: rfi "sv << first << '-' << last << " predates source "sv << slots.current->epoch << "; idr"sv;
++      slots.current->link->send(msg_e::IDR);
++      return;
++    }
++    std::int64_t range[2] {first - slots.current->offset, last - slots.current->offset};
++    slots.current->link->send(msg_e::RFI, range, sizeof(range));
++  }
++
++  void on_input(void *channel_data, std::vector<std::uint8_t> &&packet) {
++    std::lock_guard lg {lock};
++    if (!live || live->channel_data != channel_data) {
++      return;
++    }
++    controllers.note(packet);
++    if (slots.current && slots.current->delivering) {
++      slots.current->link->send(msg_e::INPUT, packet);
++    }
++  }
++}  // namespace split
+diff --git a/src/split/endpoint.h b/src/split/endpoint.h
+new file mode 100644
+index 00000000..db782aaa
+--- /dev/null
++++ b/src/split/endpoint.h
+@@ -0,0 +1,67 @@
++/**
++ * @file src/split/endpoint.h
++ * @brief Endpoint role: the GameStream side of a stream whose capture runs in a replaceable source.
++ *
++ * The endpoint owns the client's connection (HTTPS, RTSP, control, video and audio sockets, ciphers,
++ * sequence numbers and the frame counter). It never captures, encodes or injects input. The Hydra
++ * service attaches one source at a time over the attach channel; replacing the source does not touch
++ * the client's connection.
++ */
++#pragma once
++
++// standard includes
++#include <cstdint>
++#include <functional>
++#include <string>
++#include <vector>
++
++// local includes
++#include "src/rtsp.h"  // stream.h uses rtsp_stream::launch_session_t
++#include "src/stream.h"
++#include "src/thread_safe.h"
++
++namespace split {
++
++  /// True when this process runs as an endpoint (conf `split_role = endpoint`).
++  bool endpoint();
++
++  /// True when this process runs as a source (`--source <pipe>`).
++  bool source();
++
++  /**
++   * @brief Start the attach channel (conf `split_attach_pipe`): connect, and reconnect whenever it
++   *        breaks, for the life of the process.
++   */
++  void endpoint_init();
++
++  /**
++   * @brief Wait until a source has reported its encoder capabilities.
++   *
++   * The endpoint opens its listeners only after this, so serverinfo and RTSP always answer with a real
++   * source's capabilities.
++   * @return false when the service sent END or the process is shutting down first.
++   */
++  bool wait_for_caps();
++
++  /// The listeners are open; tell the service.
++  void endpoint_listening();
++
++  /**
++   * @brief A client session is streaming; route it to the attached source (and to later ones).
++   *
++   * @param channel_data The session pointer that tags its packets.
++   * @param mail The session's own mail (hdr and gamepad feedback land there).
++   * @param config The session's negotiated stream config.
++   * @param input_session_id The client's stable input identity.
++   * @param stop Ends the session (END from the service). Called with the endpoint's lock held, while the session is alive.
++   */
++  void session_started(void *channel_data, safe::mail_t mail, const stream::config_t &config, const std::string &input_session_id, std::function<void()> stop);
++
++  /// The session's video thread is ending.
++  void session_ended(void *channel_data);
++
++  /// Client control messages, in the endpoint's frame numbers.
++  void on_idr(void *channel_data);
++  void on_rfi(void *channel_data, std::int64_t first, std::int64_t last);
++  void on_input(void *channel_data, std::vector<std::uint8_t> &&packet);
++}  // namespace split
+diff --git a/src/split/handoff.h b/src/split/handoff.h
+new file mode 100644
+index 00000000..730bdc2c
+--- /dev/null
++++ b/src/split/handoff.h
+@@ -0,0 +1,143 @@
++/**
++ * @file src/split/handoff.h
++ * @brief IDR-gated make-before-break attachment slot tracker for split::endpoint (Hydra patch 0006).
++ */
++#pragma once
++
++// standard includes
++#include <cstdint>
++#include <memory>
++#include <utility>
++
++namespace split {
++
++  /**
++   * @brief Tracks the active (`current`) and warming (`pending`) source attachments on a split endpoint.
++   *
++   * When a replacement source attaches while `current` is already delivering a live session
++   * (same-seat make-before-break, e.g. Clone <-> Extra), `current` continues delivering video,
++   * audio and input until `pending` produces its first IDR frame. At that moment `promote_pending()`
++   * swaps `pending` into `current` atomically and returns the superseded source to release (`STOP`),
++   * cutting same-seat picture interruption from seconds to ~1 frame.
++   *
++   * Cross-seat transfers, sign-out and Turn Off send `DETACH` first (`current` is cleared before the
++   * next `ATTACH`), so strict seat isolation is preserved with zero overlap.
++   */
++  template<class Attachment>
++  class handoff_slots_t {
++  public:
++    struct drop_result_t {
++      bool matched = false;
++      bool was_pending = false;
++      bool promoted_pending = false;
++      std::shared_ptr<Attachment> dropped;
++    };
++
++    std::shared_ptr<Attachment> current;
++    std::shared_ptr<Attachment> pending;
++
++    bool is_current(const std::shared_ptr<Attachment> &a) const {
++      return a && current == a;
++    }
++
++    bool is_pending(const std::shared_ptr<Attachment> &a) const {
++      return a && pending == a;
++    }
++
++    std::uint64_t reported_epoch() const {
++      if (pending) {
++        return pending->epoch;
++      }
++      return current ? current->epoch : 0;
++    }
++
++    /**
++     * @brief Attach `incoming`. Returns up to two superseded attachments that the caller must release.
++     */
++    std::pair<std::shared_ptr<Attachment>, std::shared_ptr<Attachment>> attach(
++      std::shared_ptr<Attachment> incoming,
++      bool hold_current_until_idr
++    ) {
++      if (hold_current_until_idr && current) {
++        auto old_pending = std::exchange(pending, std::move(incoming));
++        return {std::move(old_pending), nullptr};
++      }
++      auto old_pending = std::exchange(pending, nullptr);
++      auto old_current = std::exchange(current, std::move(incoming));
++      return {std::move(old_pending), std::move(old_current)};
++    }
++
++    /**
++     * @brief Atomically promote `a` from `pending` to `current` when its first IDR arrives.
++     * @return The superseded `current` attachment to release, or null if `a` is not `pending`.
++     */
++    std::shared_ptr<Attachment> promote_pending(const std::shared_ptr<Attachment> &a) {
++      if (!a || pending != a) {
++        return nullptr;
++      }
++      pending.reset();
++      return std::exchange(current, a);
++    }
++
++    /**
++     * @brief Promote any `pending` attachment to `current` (used on session start/end boundaries).
++     * @return The superseded `current` attachment to release, or null if there was no `pending`.
++     */
++    std::shared_ptr<Attachment> promote_pending_if_any() {
++      if (!pending) {
++        return nullptr;
++      }
++      return std::exchange(current, std::exchange(pending, nullptr));
++    }
++
++    /**
++     * @brief Remove `a` after STOPPED or link EOF.
++     *
++     * If `current` drops while `pending` is warming, `pending` is promoted to `current` so the
++     * in-flight replacement continues without falsely telling the service no source exists.
++     */
++    drop_result_t drop(const std::shared_ptr<Attachment> &a) {
++      if (!a) {
++        return {};
++      }
++      if (pending == a) {
++        pending.reset();
++        return {true, true, false, a};
++      }
++      if (current == a) {
++        current = std::exchange(pending, nullptr);
++        return {true, false, current != nullptr, a};
++      }
++      return {};
++    }
++
++    /**
++     * @brief Detach whichever slot matches `epoch`.
++     * @return The detached attachment to release, or null if neither slot matched.
++     */
++    std::shared_ptr<Attachment> detach_by_epoch(std::uint64_t epoch) {
++      if (pending && pending->epoch == epoch) {
++        return std::exchange(pending, nullptr);
++      }
++      if (current && current->epoch == epoch) {
++        return std::exchange(current, std::exchange(pending, nullptr));
++      }
++      return nullptr;
++    }
++
++    std::shared_ptr<Attachment> find_by_epoch(std::uint64_t epoch) const {
++      if (current && current->epoch == epoch) {
++        return current;
++      }
++      if (pending && pending->epoch == epoch) {
++        return pending;
++      }
++      return nullptr;
++    }
++
++    std::pair<std::shared_ptr<Attachment>, std::shared_ptr<Attachment>> clear_all() {
++      return {std::exchange(pending, nullptr), std::exchange(current, nullptr)};
++    }
++  };
++
++}  // namespace split
+diff --git a/src/split/probe_cache.cpp b/src/split/probe_cache.cpp
+new file mode 100644
+index 00000000..b98e6e78
+--- /dev/null
++++ b/src/split/probe_cache.cpp
+@@ -0,0 +1,400 @@
++/**
++ * @file src/split/probe_cache.cpp
++ * @brief Adapter-keyed encoder probe cache implementation (Hydra patch 0006).
++ */
++// standard includes
++#include <algorithm>
++#include <cctype>
++#include <cstdio>
++#include <filesystem>
++#include <fstream>
++#include <sstream>
++#include <string>
++#include <thread>
++
++#ifdef _WIN32
++  // winsock2.h must come before windows.h
++  #include <winsock2.h>
++  #include <windows.h>
++  #include <dxgi.h>
++#endif
++
++// lib includes
++#include <nlohmann/json.hpp>
++
++// local includes
++#include "probe_cache.h"
++#include "src/config.h"
++#include "src/logging.h"
++#include "src/utility.h"
++#ifdef _WIN32
++  #include "src/platform/windows/utf_utils.h"
++#endif
++
++using namespace std::literals;
++
++namespace split::probe_cache {
++  namespace {
++#ifdef _WIN32
++    template<class T>
++    void com_release(T *p) {
++      if (p) {
++        p->Release();
++      }
++    }
++#endif
++
++    std::string to_ascii_lower(std::string s) {
++      std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) {
++        return static_cast<char>(std::tolower(c));
++      });
++      return s;
++    }
++
++    bool is_hydra_slot_dir(const std::filesystem::path &dir) {
++      const auto leaf = to_ascii_lower(dir.filename().string());
++      if (leaf.size() <= 4 || leaf.compare(0, 4, "slot") != 0) {
++        return false;
++      }
++      if (!std::all_of(leaf.begin() + 4, leaf.end(), [](unsigned char c) {
++            return std::isdigit(c) != 0;
++          })) {
++        return false;
++      }
++      const auto parent_name = to_ascii_lower(dir.parent_path().filename().string());
++      return parent_name == "vd-workers";
++    }
++
++    std::string hex_u64(std::uint64_t value) {
++      char buf[17];
++      std::snprintf(buf, sizeof(buf), "%016llx", static_cast<unsigned long long>(value));
++      return std::string {buf};
++    }
++
++    std::optional<std::string> read_file_shared(const std::filesystem::path &path) {
++#ifdef _WIN32
++      // Open with FILE_SHARE_DELETE so concurrent atomic MoveFileExW writers are never blocked.
++      HANDLE h = CreateFileW(
++        path.c_str(),
++        GENERIC_READ,
++        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
++        nullptr,
++        OPEN_EXISTING,
++        FILE_ATTRIBUTE_NORMAL,
++        nullptr
++      );
++      if (h == INVALID_HANDLE_VALUE) {
++        return std::nullopt;
++      }
++      LARGE_INTEGER size {};
++      if (!GetFileSizeEx(h, &size) || size.QuadPart <= 0 || size.QuadPart > (1LL << 20)) {
++        CloseHandle(h);
++        return std::nullopt;
++      }
++      std::string out(static_cast<std::size_t>(size.QuadPart), '\0');
++      std::size_t total = 0;
++      while (total < out.size()) {
++        DWORD got = 0;
++        const auto chunk = static_cast<DWORD>(std::min<std::size_t>(out.size() - total, 65536));
++        if (!ReadFile(h, out.data() + total, chunk, &got, nullptr) || got == 0) {
++          CloseHandle(h);
++          return std::nullopt;
++        }
++        total += got;
++      }
++      CloseHandle(h);
++      return out;
++#else
++      std::ifstream in {path, std::ios::binary};
++      if (!in) {
++        return std::nullopt;
++      }
++      std::ostringstream ss;
++      ss << in.rdbuf();
++      if (!in.good() && !in.eof()) {
++        return std::nullopt;
++      }
++      return ss.str();
++#endif
++    }
++  }  // namespace
++
++  cache_key_t make_key(const adapter_identity_t &adapter) {
++    cache_key_t key;
++    key.build_version = std::string {PROJECT_VERSION} + "+" + PROJECT_VERSION_COMMIT;
++    key.adapter_luid = adapter.luid;
++    key.vendor_id = adapter.vendor_id;
++    key.device_id = adapter.device_id;
++    key.driver_version = adapter.driver_version;
++    key.requested_encoder = config::video.encoder;
++    key.requested_hevc_mode = config::video.hevc_mode;
++    key.requested_av1_mode = config::video.av1_mode;
++    key.force_video_header_replace = config::sunshine.flags[config::flag::FORCE_VIDEO_HEADER_REPLACE];
++    key.nvenc_preset = config::video.nv.quality_preset;
++    return key;
++  }
++
++  std::filesystem::path cache_path_for(const std::filesystem::path &log_file, std::uint64_t adapter_luid) {
++    if (log_file.empty() || adapter_luid == 0) {
++      return {};
++    }
++    auto dir = log_file.parent_path();
++    if (dir.empty()) {
++      return {};
++    }
++    if (is_hydra_slot_dir(dir)) {
++      dir = dir.parent_path();
++    }
++    return dir / ("encoder-probe-cache-" + hex_u64(adapter_luid) + ".json");
++  }
++
++  std::optional<adapter_identity_t> query_adapter_identity(
++    const std::string &adapter_name,
++    const std::string &mapped_output_name
++  ) {
++#ifdef _WIN32
++    util::safe_ptr<IDXGIFactory1, com_release<IDXGIFactory1>> factory;
++    if (FAILED(CreateDXGIFactory1(IID_IDXGIFactory1, reinterpret_cast<void **>(&factory)))) {
++      return std::nullopt;
++    }
++
++    const std::wstring wide_adapter = adapter_name.empty() ? std::wstring {} : utf_utils::from_utf8(adapter_name);
++    const std::wstring wide_output = mapped_output_name.empty() ? std::wstring {} : utf_utils::from_utf8(mapped_output_name);
++
++    for (UINT x = 0;; ++x) {
++      IDXGIAdapter1 *adapter_raw = nullptr;
++      if (FAILED(factory->EnumAdapters1(x, &adapter_raw))) {
++        break;
++      }
++      util::safe_ptr<IDXGIAdapter1, com_release<IDXGIAdapter1>> adapter {adapter_raw};
++      if (!adapter) {
++        continue;
++      }
++      DXGI_ADAPTER_DESC1 adapter_desc {};
++      if (FAILED(adapter->GetDesc1(&adapter_desc))) {
++        continue;
++      }
++      if ((adapter_desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0) {
++        continue;
++      }
++      if (!wide_adapter.empty() && wide_adapter != adapter_desc.Description) {
++        continue;
++      }
++
++      for (UINT y = 0;; ++y) {
++        IDXGIOutput *output_raw = nullptr;
++        if (FAILED(adapter->EnumOutputs(y, &output_raw))) {
++          break;
++        }
++        util::safe_ptr<IDXGIOutput, com_release<IDXGIOutput>> output {output_raw};
++        if (!output) {
++          continue;
++        }
++        DXGI_OUTPUT_DESC out_desc {};
++        if (FAILED(output->GetDesc(&out_desc))) {
++          continue;
++        }
++        if (!wide_output.empty() && wide_output != out_desc.DeviceName) {
++          continue;
++        }
++        if (!out_desc.AttachedToDesktop) {
++          continue;
++        }
++
++        const std::uint64_t luid =
++          (static_cast<std::uint64_t>(static_cast<std::uint32_t>(adapter_desc.AdapterLuid.HighPart)) << 32) |
++          static_cast<std::uint64_t>(static_cast<std::uint32_t>(adapter_desc.AdapterLuid.LowPart));
++        if (luid == 0) {
++          return std::nullopt;
++        }
++
++        LARGE_INTEGER umd_ver {};
++        std::uint64_t driver_version = 0;
++        if (SUCCEEDED(adapter->CheckInterfaceSupport(IID_IDXGIDevice, &umd_ver))) {
++          driver_version = static_cast<std::uint64_t>(umd_ver.QuadPart);
++        }
++
++        return adapter_identity_t {
++          luid,
++          static_cast<std::uint32_t>(adapter_desc.VendorId),
++          static_cast<std::uint32_t>(adapter_desc.DeviceId),
++          driver_version,
++        };
++      }
++    }
++    return std::nullopt;
++#else
++    (void) adapter_name;
++    (void) mapped_output_name;
++    return std::nullopt;
++#endif
++  }
++
++  std::string serialize(const cache_entry_t &entry) {
++    nlohmann::json j = {
++      {"schema_version", entry.schema_version},
++      {"build_version", entry.key.build_version},
++      {"adapter_luid", entry.key.adapter_luid},
++      {"vendor_id", entry.key.vendor_id},
++      {"device_id", entry.key.device_id},
++      {"driver_version", entry.key.driver_version},
++      {"requested_encoder", entry.key.requested_encoder},
++      {"requested_hevc_mode", entry.key.requested_hevc_mode},
++      {"requested_av1_mode", entry.key.requested_av1_mode},
++      {"force_video_header_replace", entry.key.force_video_header_replace},
++      {"nvenc_preset", entry.key.nvenc_preset},
++      {"chosen_encoder_name", entry.chosen_encoder_name},
++      {"h264_flags", entry.h264_flags},
++      {"hevc_flags", entry.hevc_flags},
++      {"av1_flags", entry.av1_flags},
++      {"active_hevc_mode", entry.active_hevc_mode},
++      {"active_av1_mode", entry.active_av1_mode},
++      {"ref_frames_invalidation", entry.ref_frames_invalidation},
++    };
++    return j.dump(2);
++  }
++
++  std::optional<cache_entry_t> deserialize(std::string_view text) {
++    try {
++      const auto j = nlohmann::json::parse(text.begin(), text.end());
++      if (!j.is_object()) {
++        return std::nullopt;
++      }
++      cache_entry_t entry;
++      entry.schema_version = j.at("schema_version").get<std::uint32_t>();
++      if (entry.schema_version != SCHEMA_VERSION) {
++        return std::nullopt;
++      }
++      entry.key.build_version = j.at("build_version").get<std::string>();
++      entry.key.adapter_luid = j.at("adapter_luid").get<std::uint64_t>();
++      entry.key.vendor_id = j.at("vendor_id").get<std::uint32_t>();
++      entry.key.device_id = j.at("device_id").get<std::uint32_t>();
++      entry.key.driver_version = j.at("driver_version").get<std::uint64_t>();
++      entry.key.requested_encoder = j.at("requested_encoder").get<std::string>();
++      entry.key.requested_hevc_mode = j.at("requested_hevc_mode").get<int>();
++      entry.key.requested_av1_mode = j.at("requested_av1_mode").get<int>();
++      entry.key.force_video_header_replace = j.at("force_video_header_replace").get<bool>();
++      entry.key.nvenc_preset = j.at("nvenc_preset").get<int>();
++      entry.chosen_encoder_name = j.at("chosen_encoder_name").get<std::string>();
++      entry.h264_flags = j.at("h264_flags").get<std::uint32_t>();
++      entry.hevc_flags = j.at("hevc_flags").get<std::uint32_t>();
++      entry.av1_flags = j.at("av1_flags").get<std::uint32_t>();
++      entry.active_hevc_mode = j.at("active_hevc_mode").get<int>();
++      entry.active_av1_mode = j.at("active_av1_mode").get<int>();
++      entry.ref_frames_invalidation = j.at("ref_frames_invalidation").get<bool>();
++      if (entry.key.adapter_luid == 0 || entry.chosen_encoder_name.empty()) {
++        return std::nullopt;
++      }
++      return entry;
++    } catch (...) {
++      return std::nullopt;
++    }
++  }
++
++  std::optional<cache_entry_t> load(const std::filesystem::path &path, const cache_key_t &expected_key) {
++    if (path.empty() || expected_key.adapter_luid == 0) {
++      return std::nullopt;
++    }
++    const auto text = read_file_shared(path);
++    if (!text) {
++      return std::nullopt;
++    }
++    auto entry = deserialize(*text);
++    if (!entry || entry->key != expected_key) {
++      return std::nullopt;
++    }
++    return entry;
++  }
++
++  bool save(const std::filesystem::path &path, const cache_entry_t &entry) {
++    if (path.empty() || entry.key.adapter_luid == 0 || entry.chosen_encoder_name.empty()) {
++      return false;
++    }
++    const auto payload = serialize(entry);
++    std::ostringstream suffix;
++#ifdef _WIN32
++    suffix << '.' << GetCurrentProcessId() << '.' << GetCurrentThreadId() << ".tmp";
++#else
++    suffix << '.' << std::hash<std::thread::id> {}(std::this_thread::get_id()) << ".tmp";
++#endif
++    auto tmp = path;
++    tmp += suffix.str();
++
++#ifdef _WIN32
++    HANDLE h = CreateFileW(
++      tmp.c_str(),
++      GENERIC_WRITE,
++      0,
++      nullptr,
++      CREATE_ALWAYS,
++      FILE_ATTRIBUTE_NORMAL,
++      nullptr
++    );
++    if (h == INVALID_HANDLE_VALUE) {
++      return false;
++    }
++    std::size_t written_total = 0;
++    bool write_ok = true;
++    while (written_total < payload.size()) {
++      DWORD put = 0;
++      const auto chunk = static_cast<DWORD>(std::min<std::size_t>(payload.size() - written_total, 65536));
++      if (!WriteFile(h, payload.data() + written_total, chunk, &put, nullptr) || put == 0) {
++        write_ok = false;
++        break;
++      }
++      written_total += put;
++    }
++    if (write_ok) {
++      FlushFileBuffers(h);
++    }
++    CloseHandle(h);
++    if (!write_ok) {
++      DeleteFileW(tmp.c_str());
++      return false;
++    }
++    if (!MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
++      DeleteFileW(tmp.c_str());
++      return false;
++    }
++    return true;
++#else
++    std::ofstream out {tmp, std::ios::binary | std::ios::trunc};
++    if (!out) {
++      return false;
++    }
++    out.write(payload.data(), static_cast<std::streamsize>(payload.size()));
++    out.flush();
++    if (!out.good()) {
++      out.close();
++      std::error_code ec;
++      std::filesystem::remove(tmp, ec);
++      return false;
++    }
++    out.close();
++    std::error_code ec;
++    std::filesystem::rename(tmp, path, ec);
++    if (ec) {
++      std::filesystem::remove(tmp, ec);
++      return false;
++    }
++    return true;
++#endif
++  }
++
++  bool invalidate(const std::filesystem::path &path) {
++    if (path.empty()) {
++      return true;
++    }
++#ifdef _WIN32
++    if (DeleteFileW(path.c_str())) {
++      return true;
++    }
++    const DWORD err = GetLastError();
++    return err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND;
++#else
++    std::error_code ec;
++    std::filesystem::remove(path, ec);
++    return !ec;
++#endif
++  }
++}  // namespace split::probe_cache
+diff --git a/src/split/probe_cache.h b/src/split/probe_cache.h
+new file mode 100644
+index 00000000..d0bc0195
+--- /dev/null
++++ b/src/split/probe_cache.h
+@@ -0,0 +1,96 @@
++/**
++ * @file src/split/probe_cache.h
++ * @brief Adapter-keyed encoder probe cache for split-source fast startup (Hydra patch 0006).
++ *
++ * `split::source` processes are spawned on demand for each session or display transition. Running
++ * the full 10-entry `video::probe_encoders()` matrix on every launch costs 14-19 s on modern GPUs
++ * and MttVDD indirect displays. This cache persists the validated encoder selection and codec
++ * capability bitmasks keyed by DXGI adapter LUID, vendor/device ID, UMD driver version, Sunshine
++ * build identity, and encoder configuration so subsequent source launches restore capabilities in
++ * < 1 ms, while any hardware/driver/config/build change or runtime capture failure invalidates and
++ * re-probes automatically.
++ */
++#pragma once
++
++// standard includes
++#include <cstdint>
++#include <filesystem>
++#include <optional>
++#include <string>
++#include <string_view>
++
++namespace split::probe_cache {
++  constexpr std::uint32_t SCHEMA_VERSION = 1;
++
++  /// Hardware + driver identity of a target DXGI adapter.
++  struct adapter_identity_t {
++    std::uint64_t luid = 0;  ///< Packed DXGI AdapterLuid `(HighPart << 32) | LowPart`.
++    std::uint32_t vendor_id = 0;
++    std::uint32_t device_id = 0;
++    std::uint64_t driver_version = 0;  ///< UMD driver version from `CheckInterfaceSupport`.
++
++    bool operator==(const adapter_identity_t &) const = default;
++  };
++
++  /// Complete identity key governing whether a cached probe entry is valid.
++  struct cache_key_t {
++    std::string build_version;
++    std::uint64_t adapter_luid = 0;
++    std::uint32_t vendor_id = 0;
++    std::uint32_t device_id = 0;
++    std::uint64_t driver_version = 0;
++    std::string requested_encoder;
++    int requested_hevc_mode = 0;
++    int requested_av1_mode = 0;
++    bool force_video_header_replace = false;
++    int nvenc_preset = 0;
++
++    bool operator==(const cache_key_t &) const = default;
++  };
++
++  /// Cached result of a successful `video::probe_encoders()` run on one adapter.
++  struct cache_entry_t {
++    std::uint32_t schema_version = SCHEMA_VERSION;
++    cache_key_t key;
++    std::string chosen_encoder_name;
++    std::uint32_t h264_flags = 0;
++    std::uint32_t hevc_flags = 0;
++    std::uint32_t av1_flags = 0;
++    int active_hevc_mode = 0;
++    int active_av1_mode = 0;
++    bool ref_frames_invalidation = false;
++
++    bool operator==(const cache_entry_t &) const = default;
++  };
++
++  /// Build the cache key for the current Sunshine build and video configuration on `adapter`.
++  cache_key_t make_key(const adapter_identity_t &adapter);
++
++  /// Compute the adapter-keyed cache file path beside `log_file` (shared across `vd-workers\slotN`
++  /// when running under Hydra's worker root). Returns an empty path if `log_file` is empty or
++  /// `adapter_luid == 0`.
++  std::filesystem::path cache_path_for(const std::filesystem::path &log_file, std::uint64_t adapter_luid);
++
++  /// Query the DXGI adapter LUID, PCI IDs, and UMD driver version backing `(adapter_name,
++  /// mapped_output_name)` without creating a D3D11 device or running Desktop Duplication.
++  std::optional<adapter_identity_t> query_adapter_identity(
++    const std::string &adapter_name,
++    const std::string &mapped_output_name
++  );
++
++  /// Serialize a cache entry to JSON.
++  std::string serialize(const cache_entry_t &entry);
++
++  /// Deserialize and structurally validate a cache entry from JSON (`std::nullopt` on any error).
++  std::optional<cache_entry_t> deserialize(std::string_view text);
++
++  /// Load and validate a cache entry from `path`, returning `std::nullopt` on missing/corrupt file
++  /// or any key mismatch.
++  std::optional<cache_entry_t> load(const std::filesystem::path &path, const cache_key_t &expected_key);
++
++  /// Atomically write `entry` to `path` via a per-process/thread temporary file + replace.
++  bool save(const std::filesystem::path &path, const cache_entry_t &entry);
++
++  /// Remove the cache file at `path` (idempotent; returns `true` when deleted or already absent).
++  bool invalidate(const std::filesystem::path &path);
++}  // namespace split::probe_cache
+diff --git a/src/split/source.cpp b/src/split/source.cpp
+new file mode 100644
+index 00000000..783ddba5
+--- /dev/null
++++ b/src/split/source.cpp
+@@ -0,0 +1,316 @@
++/**
++ * @file src/split/source.cpp
++ * @brief Source role: capture, encode and inject input for one session, with no network.
++ *
++ * `sunshine <conf> --source <pipe>`: the Hydra service starts it in the target session. After a
++ * worker's start-up (display mapping, encoder probe, input) it connects the source link, says HELLO,
++ * and stays warm until the endpoint sends START for a live session. It runs the same capture, encoder
++ * and input code as a worker, against a local mail, and relays what a worker would put on the network.
++ */
++// standard includes
++#include <atomic>
++#include <future>
++#include <memory>
++#include <mutex>
++#include <thread>
++
++// platform includes
++// winsock2.h must come before windows.h
++#include <winsock2.h>
++#include <windows.h>
++
++// local includes
++#include "source.h"
++#include "src/audio.h"
++#include "src/config.h"
++#include "src/globals.h"
++#include "src/input.h"
++#include "src/logging.h"
++#include "src/platform/common.h"
++#include "src/platform/windows/utf_utils.h"
++#include "src/rtsp.h"  // stream.h uses rtsp_stream::launch_session_t
++#include "src/stream.h"
++#include "src/video.h"
++#include "wire.h"
++
++using namespace std::literals;
++
++namespace split {
++  namespace {
++    using wire::msg_e;
++
++    /// One served session. A stale packet from a stopped run carries an older tag and is dropped.
++    struct run_t {
++      std::uint32_t run;  ///< the endpoint's number for this START
++      void *tag;  ///< channel_data of this run's packets; never reused, unlike the run's address
++      safe::mail_t mail;
++      std::shared_ptr<input::input_t> input;
++      std::shared_ptr<std::atomic_bool> stopping = std::make_shared<std::atomic_bool>(false);
++      std::thread video;
++      std::thread audio;
++      std::thread hdr;
++      std::thread feedback;
++    };
++
++    wire::link_t *link;
++    std::mutex lock;
++    std::mutex lifecycle_lock;  ///< Serializes start_run / stop_run so streaming_will_start/stop pair 1-for-1.
++    std::uintptr_t next_tag = 1;
++    std::unique_ptr<run_t> run;
++    probe_gate_t probe_gate;
++
++    void send_text(msg_e type, std::string_view text) {
++      link->send(type, text.data(), text.size());
++    }
++
++    void send_video(std::uint32_t run_id, video::packet_t &packet) {
++      std::string_view payload {(char *) packet->data(), packet->data_size()};
++      std::vector<std::uint8_t> replaced;
++      // The endpoint never sees the source's replacement table, so apply it here, as the broadcast
++      // thread would before packetizing.
++      if (packet->is_idr() && packet->replacements) {
++        for (auto &r : *packet->replacements) {
++          replaced = stream::replace(payload, r.old, r._new);
++          payload = {(char *) replaced.data(), replaced.size()};
++        }
++      }
++      wire::video_hdr_t hdr {
++        run_id,
++        packet->frame_index(),
++        packet->frame_timestamp ? packet->frame_timestamp->time_since_epoch().count() : 0,
++        packet->is_idr(),
++        packet->after_ref_frame_invalidation,
++      };
++      std::vector<std::uint8_t> out(sizeof(hdr) + payload.size());
++      std::memcpy(out.data(), &hdr, sizeof(hdr));
++      std::memcpy(out.data() + sizeof(hdr), payload.data(), payload.size());
++      link->send(msg_e::VIDEO, out);
++    }
++
++    /// The run a packet belongs to, if it is the current one.
++    std::optional<std::uint32_t> current_run(void *tag) {
++      std::lock_guard lg {lock};
++      if (run && run->tag == tag) {
++        return run->run;
++      }
++      return std::nullopt;
++    }
++
++    /// Relays this process's encoded output. The queues are process-wide, as in a worker.
++    void pump_video() {
++      auto packets = mail::man->queue<video::packet_t>(mail::video_packets);
++      while (auto packet = packets->pop()) {
++        if (auto r = current_run(packet->channel_data)) {
++          send_video(*r, packet);
++        }
++      }
++    }
++
++    void pump_audio() {
++      auto packets = mail::man->queue<audio::packet_t>(mail::audio_packets);
++      while (auto packet = packets->pop()) {
++        if (auto r = current_run(packet->first)) {
++          std::vector<std::uint8_t> out(sizeof(*r) + packet->second.size());
++          std::memcpy(out.data(), &*r, sizeof(*r));
++          std::copy(std::begin(packet->second), std::end(packet->second), out.begin() + sizeof(*r));
++          link->send(msg_e::AUDIO, out);
++        }
++      }
++    }
++
++    /// Run a task after everything already queued on the task pool (input resets go there) and wait.
++    void drain_task_pool() {
++      std::promise<void> done;
++      auto future = done.get_future();
++      task_pool.push([&done]() {
++        done.set_value();
++      });
++      future.wait();
++    }
++
++    void stop_run_locked() {
++      std::unique_ptr<run_t> r;
++      {
++        std::lock_guard lg {lock};
++        r = std::move(run);
++      }
++      if (!r) {
++        return;
++      }
++      r->stopping->store(true);
++      r->mail->event<bool>(mail::shutdown)->raise(true);
++      r->mail->event<video::hdr_info_t>(mail::hdr)->stop();
++      r->mail->queue<platf::gamepad_feedback_msg_t>(mail::gamepad_feedback)->stop();
++      r->video.join();
++      r->audio.join();
++      r->hdr.join();
++      r->feedback.join();
++      // Release every key, button and pad this source holds, as a worker does at session stop, and
++      // make sure it has happened before this source takes new input or exits.
++      input::reset(r->input);
++      drain_task_pool();
++      platf::streaming_will_stop();
++      BOOST_LOG(info) << "split-source: stop; input reset done"sv;
++    }
++
++    void stop_run() {
++      std::lock_guard lg {lifecycle_lock};
++      stop_run_locked();
++    }
++
++    void start_run(const wire::start_t &start) {
++      std::lock_guard lifecycle_lg {lifecycle_lock};
++      stop_run_locked();
++      if (mail::man->event<bool>(mail::shutdown)->peek()) {
++        return;
++      }
++      // main() already probed encoders before source_main(); re-probe only after RETARGET or an
++      // unexpected capture exit so a fresh source swap does not pay a second multi-second probe.
++      if (!probe_gate.ensure_probed(video::probe_encoders)) {
++        BOOST_LOG(error) << "split-source: no working encoder"sv;
++        send_text(msg_e::STOPPED, "no working encoder"sv);
++        return;
++      }
++      auto r = std::make_unique<run_t>();
++      r->run = start.run;
++      r->tag = (void *) next_tag++;
++      r->mail = std::make_shared<safe::mail_raw_t>();
++      r->input = input::alloc(r->mail, start.input_session_id);
++      auto tag = r->tag;
++      auto mail = r->mail;
++      auto stopping = r->stopping;
++      auto &v = start.video;
++      BOOST_LOG(info) << "split-source: start "sv << v.width << 'x' << v.height << '@' << v.framerate << " format="sv << v.videoFormat;
++
++      // Run session-scoped streaming setup (DWM MMCSS, nvprefs, Mouse Keys for headless seats) in
++      // the source's interactive session; paired 1-for-1 with streaming_will_stop() in stop_run_locked().
++      platf::streaming_will_start();
++
++      r->hdr = std::thread {[mail]() {
++        auto hdr = mail->event<video::hdr_info_t>(mail::hdr);
++        while (auto info = hdr->pop()) {
++          link->send(msg_e::HDR, info.get(), sizeof(video::hdr_info_raw_t));
++        }
++      }};
++      r->feedback = std::thread {[mail]() {
++        auto feedback = mail->queue<platf::gamepad_feedback_msg_t>(mail::gamepad_feedback);
++        while (auto msg = feedback->pop()) {
++          link->send(msg_e::FEEDBACK, &*msg, sizeof(*msg));
++        }
++      }};
++      // Publish the run and start capture in one step: its first packet (the IDR) must find the run
++      // current, and a STOP or shutdown in between must find all its threads.
++      std::lock_guard lg {lock};
++      r->video = std::thread {[mail, tag, stopping, cfg = start.video]() {
++        platf::set_thread_name("source::video");
++        video::capture(mail, cfg, tag);
++        // Capture ends on STOP, or by itself when it cannot go on (no encoder for the negotiated
++        // stream on any adapter). Only the second is news for the endpoint.
++        if (!stopping->load()) {
++          video::invalidate_encoder_probe_cache();
++          probe_gate.mark_needed();
++          BOOST_LOG(warning) << "split-source: capture ended; stopped sent"sv;
++          send_text(msg_e::STOPPED, "capture ended"sv);
++        }
++      }};
++      r->audio = std::thread {[mail, tag, cfg = wire::audio_config(start)]() {
++        platf::set_thread_name("source::audio");
++        audio::capture(mail, cfg, tag);
++      }};
++      run = std::move(r);
++    }
++
++    wire::caps_t caps() {
++      wire::caps_t c {
++        video::active_hevc_mode,
++        video::active_av1_mode,
++        video::last_encoder_probe_supported_ref_frames_invalidation,
++      };
++      for (int x = 0; x < 3; ++x) {
++        c.yuv444[x] = video::last_encoder_probe_supported_yuv444_for_codec[x];
++      }
++      return c;
++    }
++
++    template<class F>
++    void with_run(F &&fn) {
++      std::lock_guard lg {lock};
++      if (run) {
++        fn(*run);
++      }
++    }
++
++    void retarget(const wire::target_t &target) {
++      const auto applied = video::set_display_target(target.output_name, std::string_view {target.adapter_name});
++      probe_gate.mark_needed();
++      BOOST_LOG(info) << "split-source: retarget output="sv << applied.output_name << " adapter="sv << applied.adapter_name
++                      << " generation="sv << applied.generation;
++    }
++
++    /// Serve the endpoint's messages until the link ends.
++    void read_link() {
++      while (auto frame = link->recv()) {
++        switch (frame->type) {
++          case msg_e::START:
++            if (auto start = wire::decode_start(frame->payload)) {
++              start_run(*start);
++            }
++            break;
++          case msg_e::STOP:
++            stop_run();
++            break;
++          case msg_e::IDR:
++            with_run([](run_t &r) {
++              r.mail->event<bool>(mail::idr)->raise(true);
++            });
++            break;
++          case msg_e::RFI:
++            if (auto range = wire::pod<std::array<std::int64_t, 2>>(frame->payload)) {
++              with_run([&](run_t &r) {
++                r.mail->event<std::pair<std::int64_t, std::int64_t>>(mail::invalidate_ref_frames)->raise(std::make_pair((*range)[0], (*range)[1]));
++              });
++            }
++            break;
++          case msg_e::INPUT:
++            with_run([&](run_t &r) {
++              input::passthrough(r.input, std::move(frame->payload));
++            });
++            break;
++          case msg_e::RETARGET_SOURCE:
++            if (auto target = wire::decode_target(frame->payload.data(), frame->payload.size())) {
++              retarget(*target);
++            }
++            break;
++          default:
++            BOOST_LOG(warning) << "split-source: unexpected message from the endpoint "sv << (std::uint32_t) frame->type;
++        }
++      }
++      // The endpoint released this source or ended.
++      BOOST_LOG(info) << "split-source: link closed"sv;
++      mail::man->event<bool>(mail::shutdown)->raise(true);
++    }
++  }  // namespace
++
++  int source_main() {
++    auto name = utf_utils::from_utf8(config::split.link);
++    auto h = CreateFileW(name.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, nullptr);
++    if (h == INVALID_HANDLE_VALUE) {
++      BOOST_LOG(error) << "split-source: cannot open link "sv << config::split.link << ": "sv << GetLastError();
++      return 2;
++    }
++    // Lives as long as the process: the threads that use it may still be blocked at exit.
++    link = new wire::link_t {h, false};
++
++    auto hello = caps();
++    link->send(msg_e::HELLO, &hello, sizeof(hello));
++    BOOST_LOG(info) << "split-source: link "sv << config::split.link << " connected; hello sent"sv;
++
++    std::thread {pump_video}.detach();
++    std::thread {pump_audio}.detach();
++    std::thread {read_link}.detach();
++
++    mail::man->event<bool>(mail::shutdown)->view();
++    stop_run();
++    return 0;
++  }
++}  // namespace split
+diff --git a/src/split/source.h b/src/split/source.h
+new file mode 100644
+index 00000000..1e40ae36
+--- /dev/null
++++ b/src/split/source.h
+@@ -0,0 +1,53 @@
++/**
++ * @file src/split/source.h
++ * @brief Source role entry point.
++ */
++#pragma once
++
++// standard includes
++#include <atomic>
++
++namespace split {
++  /**
++   * @brief Tracks whether the source must re-run `video::probe_encoders()` before starting capture.
++   *
++   * `main()` already probes encoders right before `source_main()`, so an initial `START` skips a
++   * redundant probe. `RETARGET_SOURCE` or an unexpected capture exit marks a re-probe needed, and
++   * a failed re-probe leaves it marked so a later `START` retries.
++   */
++  class probe_gate_t {
++  public:
++    void mark_needed() {
++      needed_.store(true, std::memory_order_release);
++    }
++
++    bool needed() const {
++      return needed_.load(std::memory_order_acquire);
++    }
++
++    /// @return true when ready to capture (no re-probe needed, or `probe()` returned 0).
++    template<class ProbeFn>
++    bool ensure_probed(ProbeFn &&probe) {
++      if (!needed_.exchange(false, std::memory_order_acq_rel)) {
++        return true;
++      }
++      if (probe() == 0) {
++        return true;
++      }
++      needed_.store(true, std::memory_order_release);
++      return false;
++    }
++
++  private:
++    std::atomic_bool needed_ {false};
++  };
++
++  /**
++   * @brief Serve one source link (`--source <pipe name>`) until the endpoint ends it or the process
++   *        shuts down.
++   *
++   * Runs after a worker's normal start-up (display, encoder probe, input), in place of its listeners.
++   * @return The process exit code.
++   */
++  int source_main();
++}  // namespace split
+diff --git a/src/split/wire.cpp b/src/split/wire.cpp
+new file mode 100644
+index 00000000..3f4ed6a1
+--- /dev/null
++++ b/src/split/wire.cpp
+@@ -0,0 +1,316 @@
++/**
++ * @file src/split/wire.cpp
++ * @brief Framing and messages for the endpoint/source split.
++ */
++// standard includes
++#include <cstring>
++#include <functional>
++#include <utility>
++
++// platform includes
++// winsock2.h must come before windows.h
++#include <winsock2.h>
++#include <windows.h>
++
++// local includes
++#include "wire.h"
++
++namespace split::wire {
++
++  bool overlapped_io(void *handle, void *event, const std::function<BOOL(OVERLAPPED *)> &start, unsigned long &transferred) {
++    OVERLAPPED ov {};
++    ov.hEvent = (HANDLE) event;
++    if (!start(&ov) && GetLastError() != ERROR_IO_PENDING) {
++      return false;
++    }
++    DWORD n = 0;
++    if (!GetOverlappedResult((HANDLE) handle, &ov, &n, TRUE)) {
++      return false;
++    }
++    transferred = n;
++    return true;
++  }
++
++  link_t::link_t(void *handle, bool server_end):
++      handle_ {handle},
++      server_end_ {server_end},
++      read_event_ {CreateEventW(nullptr, TRUE, FALSE, nullptr)},
++      write_event_ {CreateEventW(nullptr, TRUE, FALSE, nullptr)} {
++    writer_ = std::thread {&link_t::write_loop, this};
++  }
++
++  link_t::~link_t() {
++    close();
++    writer_.join();
++    CloseHandle((HANDLE) handle_);
++    CloseHandle((HANDLE) read_event_);
++    CloseHandle((HANDLE) write_event_);
++  }
++
++  void link_t::close() {
++    {
++      std::lock_guard lg {lock_};
++      if (closed_) {
++        return;
++      }
++      closed_ = true;
++      queue_.clear();
++    }
++    cv_.notify_all();
++    // Ends I/O in progress on this handle from any thread. A server end is also disconnected, so a
++    // read or write that starts after this fails at once instead of waiting for a peer.
++    CancelIoEx((HANDLE) handle_, nullptr);
++    if (server_end_) {
++      DisconnectNamedPipe((HANDLE) handle_);
++    }
++  }
++
++  void link_t::finish() {
++    {
++      std::lock_guard lg {lock_};
++      finishing_ = true;
++    }
++    cv_.notify_all();
++  }
++
++  bool link_t::read_exact(void *dst, std::size_t size) {
++    auto p = (std::uint8_t *) dst;
++    while (size) {
++      unsigned long got = 0;
++      auto read = [&](OVERLAPPED *ov) {
++        return ReadFile((HANDLE) handle_, p, (DWORD) size, nullptr, ov);
++      };
++      if (!overlapped_io(handle_, read_event_, read, got) || got == 0) {
++        return false;
++      }
++      p += got;
++      size -= got;
++    }
++    return true;
++  }
++
++  bool link_t::write_all(const void *src, std::size_t size) {
++    auto p = (const std::uint8_t *) src;
++    while (size) {
++      unsigned long put = 0;
++      auto write = [&](OVERLAPPED *ov) {
++        return WriteFile((HANDLE) handle_, p, (DWORD) size, nullptr, ov);
++      };
++      if (!overlapped_io(handle_, write_event_, write, put)) {
++        return false;
++      }
++      p += put;
++      size -= put;
++    }
++    return true;
++  }
++
++  void link_t::write_loop() {
++    while (true) {
++      std::vector<std::uint8_t> bytes;
++      {
++        std::unique_lock ul {lock_};
++        cv_.wait(ul, [this] {
++          return closed_ || finishing_ || !queue_.empty();
++        });
++        if (closed_) {
++          return;
++        }
++        if (queue_.empty()) {
++          // finishing_: everything is written. FlushFileBuffers returns once the peer has read it.
++          closed_ = true;
++          ul.unlock();
++          if (server_end_) {
++            FlushFileBuffers((HANDLE) handle_);
++            CancelIoEx((HANDLE) handle_, nullptr);
++            DisconnectNamedPipe((HANDLE) handle_);
++          }
++          return;
++        }
++        bytes = std::move(queue_.front());
++        queue_.pop_front();
++      }
++      if (!write_all(bytes.data(), bytes.size())) {
++        {
++          std::lock_guard lg {lock_};
++          closed_ = true;
++          queue_.clear();
++        }
++        // Cancel any pending overlapped ConnectNamedPipe/ReadFile on a server end (e.g. released
++        // before a source connected) so the reader thread exits instead of leaking.
++        if (server_end_) {
++          CancelIoEx((HANDLE) handle_, nullptr);
++          DisconnectNamedPipe((HANDLE) handle_);
++        }
++        return;
++      }
++    }
++  }
++
++  bool link_t::send(msg_e type, const void *data, std::size_t size) {
++    std::vector<std::uint8_t> bytes(8 + size);
++    const std::uint32_t head[2] {(std::uint32_t) type, (std::uint32_t) size};
++    std::memcpy(bytes.data(), head, sizeof(head));
++    if (size) {
++      std::memcpy(bytes.data() + 8, data, size);
++    }
++    {
++      std::lock_guard lg {lock_};
++      if (closed_ || finishing_) {
++        return false;
++      }
++      queue_.push_back(std::move(bytes));
++    }
++    cv_.notify_one();
++    return true;
++  }
++
++  std::optional<frame_t> link_t::recv() {
++    std::uint32_t head[2];
++    if (!read_exact(head, sizeof(head)) || head[1] > MAX_PAYLOAD) {
++      return std::nullopt;
++    }
++    frame_t frame {(msg_e) head[0], std::vector<std::uint8_t>(head[1])};
++    if (head[1] && !read_exact(frame.payload.data(), head[1])) {
++      return std::nullopt;
++    }
++    return frame;
++  }
++
++  bool link_t::accept(unsigned long *error) {
++    OVERLAPPED ov {};
++    ov.hEvent = (HANDLE) read_event_;
++    ResetEvent(ov.hEvent);
++    bool connected = false;
++    DWORD err = ERROR_SUCCESS;
++    {
++      std::lock_guard lg {lock_};
++      if (closed_) {
++        if (error) {
++          *error = ERROR_OPERATION_ABORTED;
++        }
++        return false;
++      }
++      connected = ConnectNamedPipe((HANDLE) handle_, &ov) != 0;
++      if (!connected) {
++        err = GetLastError();
++      }
++    }
++    if (connected || err == ERROR_PIPE_CONNECTED) {
++      return true;
++    }
++    if (err == ERROR_IO_PENDING) {
++      DWORD unused = 0;
++      if (GetOverlappedResult((HANDLE) handle_, &ov, &unused, TRUE)) {
++        return true;
++      }
++      err = GetLastError();
++    }
++    if (error) {
++      *error = err;
++    }
++    return false;
++  }
++
++  namespace {
++    struct start_fixed_t {
++      std::uint32_t run;
++      video::config_t video;
++      std::int32_t audio_packet_duration;
++      std::int32_t audio_channels;
++      std::int32_t audio_mask;
++      audio::stream_params_t audio_custom;
++      std::uint32_t audio_flags;
++    };
++
++    void put_string(std::vector<std::uint8_t> &out, std::string_view s) {
++      const auto n = (std::uint32_t) s.size();
++      const auto at = out.size();
++      out.resize(at + sizeof(n) + s.size());
++      std::memcpy(out.data() + at, &n, sizeof(n));
++      std::memcpy(out.data() + at + sizeof(n), s.data(), s.size());
++    }
++
++    bool get_string(const std::uint8_t *&p, const std::uint8_t *end, std::string &s) {
++      std::uint32_t n;
++      if ((std::size_t) (end - p) < sizeof(n)) {
++        return false;
++      }
++      std::memcpy(&n, p, sizeof(n));
++      p += sizeof(n);
++      if ((std::size_t) (end - p) < n) {
++        return false;
++      }
++      s.assign((const char *) p, n);
++      p += n;
++      return true;
++    }
++  }  // namespace
++
++  std::vector<std::uint8_t> encode(const start_t &start) {
++    start_fixed_t fixed {
++      start.run,
++      start.video,
++      start.audio_packet_duration,
++      start.audio_channels,
++      start.audio_mask,
++      start.audio_custom,
++      start.audio_flags,
++    };
++    std::vector<std::uint8_t> out(sizeof(fixed) + start.input_session_id.size());
++    std::memcpy(out.data(), &fixed, sizeof(fixed));
++    std::memcpy(out.data() + sizeof(fixed), start.input_session_id.data(), start.input_session_id.size());
++    return out;
++  }
++
++  std::optional<start_t> decode_start(const std::vector<std::uint8_t> &payload) {
++    auto fixed = pod_prefix<start_fixed_t>(payload);
++    if (!fixed) {
++      return std::nullopt;
++    }
++    return start_t {
++      fixed->run,
++      fixed->video,
++      fixed->audio_packet_duration,
++      fixed->audio_channels,
++      fixed->audio_mask,
++      fixed->audio_custom,
++      fixed->audio_flags,
++      std::string(payload.begin() + sizeof(start_fixed_t), payload.end()),
++    };
++  }
++
++  std::vector<std::uint8_t> encode(const target_t &target) {
++    std::vector<std::uint8_t> out;
++    put_string(out, target.output_name);
++    put_string(out, target.adapter_name);
++    return out;
++  }
++
++  std::optional<target_t> decode_target(const std::uint8_t *data, std::size_t size) {
++    const std::uint8_t *p = data;
++    const std::uint8_t *end = data + size;
++    target_t target;
++    if (!get_string(p, end, target.output_name) || !get_string(p, end, target.adapter_name) || p != end) {
++      return std::nullopt;
++    }
++    return target;
++  }
++
++  audio::config_t audio_config(const start_t &start) {
++    audio::config_t config {};
++    config.packetDuration = start.audio_packet_duration;
++    config.channels = start.audio_channels;
++    config.mask = start.audio_mask;
++    config.customStreamParams = start.audio_custom;
++    config.flags = std::bitset<audio::config_t::MAX_FLAGS>(start.audio_flags);
++    return config;
++  }
++
++  std::vector<std::uint8_t> u64_and_text(std::uint64_t value, std::string_view text) {
++    std::vector<std::uint8_t> out(sizeof(value) + text.size());
++    std::memcpy(out.data(), &value, sizeof(value));
++    std::memcpy(out.data() + sizeof(value), text.data(), text.size());
++    return out;
++  }
++}  // namespace split::wire
+diff --git a/src/split/wire.h b/src/split/wire.h
+new file mode 100644
+index 00000000..24e809c1
+--- /dev/null
++++ b/src/split/wire.h
+@@ -0,0 +1,233 @@
++/**
++ * @file src/split/wire.h
++ * @brief Framing and messages for the endpoint/source split (Hydra patch 0006).
++ *
++ * Two byte streams exist, both local named pipes created by the Hydra service:
++ *  - The attach channel (service <-> endpoint): ATTACH, DETACH, END, RETARGET from the service;
++ *    SESSION_STARTED, SESSION_ENDED, SOURCE_LOST, STATE, SOURCE_STREAMING from the endpoint.
++ *  - A source link (endpoint <-> one source): the encoded stream and its back channels.
++ *
++ * Every message is [u32 type][u32 length][payload], little-endian. A link carries one source for its
++ * whole life; replacing the source is a new link, so no message needs a source id.
++ * The contract is docs/design/sunshine-endpoint-source-split.md in Hydra.
++ */
++#pragma once
++
++// standard includes
++#include <array>
++#include <bit>
++#include <condition_variable>
++#include <cstdint>
++#include <cstring>
++#include <deque>
++#include <functional>
++#include <mutex>
++#include <optional>
++#include <string>
++#include <string_view>
++#include <thread>
++#include <type_traits>
++#include <vector>
++
++// local includes
++#include "src/audio.h"
++#include "src/video.h"
++
++// The Windows OVERLAPPED struct, without pulling windows.h into every includer.
++struct _OVERLAPPED;
++
++namespace split::wire {
++
++  enum class msg_e : std::uint32_t {
++    // attach channel, service -> endpoint
++    ATTACH = 1,  ///< u64 source link handle (server end, already in the endpoint), u64 epoch
++    DETACH = 2,  ///< u64 epoch
++    END = 3,  ///< utf-8 reason; the endpoint ends the client's session and exits
++    RETARGET = 4,  ///< u64 epoch, u32 n, output_name, u32 m, adapter_name (empty = none)
++    // attach channel, endpoint -> service
++    SESSION_STARTED = 10,  ///< a client session started streaming
++    SESSION_ENDED = 11,  ///< that session ended
++    SOURCE_LOST = 12,  ///< u64 epoch, utf-8 reason: the attached source ended or broke
++    STATE = 13,  ///< u64 epoch (0 = none), u8 session live, u8 listening
++    SOURCE_STREAMING = 14,  ///< u64 epoch: the source's first IDR reached the client
++
++    // source link, source -> endpoint
++    HELLO = 20,  ///< caps_t
++    VIDEO = 21,  ///< video_hdr_t + encoded frame (replacements already applied)
++    AUDIO = 22,  ///< u32 run + opus packet
++    HDR = 23,  ///< video::hdr_info_raw_t
++    FEEDBACK = 24,  ///< platf::gamepad_feedback_msg_t
++    STOPPED = 25,  ///< utf-8 reason: capture ended in the source
++    // source link, endpoint -> source
++    START = 30,  ///< start_t
++    IDR = 31,  ///< empty
++    RFI = 32,  ///< i64 first, i64 last, in the source's own frame numbers
++    INPUT = 33,  ///< one decrypted input packet, as the client sent it
++    STOP = 34,  ///< empty; the source resets input and stops capture
++    RETARGET_SOURCE = 35,  ///< u32 n, output_name, u32 m, adapter_name
++  };
++
++  /// A payload above this is a broken peer, not a frame.
++  constexpr std::uint32_t MAX_PAYLOAD = 64u << 20;
++
++  /// What the source's encoder probe found. The endpoint answers serverinfo and RTSP with it.
++  struct caps_t {
++    std::int32_t active_hevc_mode;
++    std::int32_t active_av1_mode;
++    std::uint8_t ref_frames_invalidation;
++    std::array<std::uint8_t, 3> yuv444;  ///< H.264, HEVC, AV1
++  };
++
++  struct video_hdr_t {
++    std::uint32_t run;  ///< the START this frame belongs to
++    std::int64_t frame_index;  ///< the source's frame number
++    std::int64_t timestamp_ticks;  ///< steady_clock ticks, 0 = none; QPC-based, so shared across processes
++    std::uint8_t is_idr;
++    std::uint8_t after_ref_frame_invalidation;
++  };
++
++  /// What a source needs to serve the session that is live on the endpoint.
++  struct start_t {
++    std::uint32_t run;  ///< numbers this START; the source tags its frames and audio with it
++    video::config_t video;
++    std::int32_t audio_packet_duration;
++    std::int32_t audio_channels;
++    std::int32_t audio_mask;
++    audio::stream_params_t audio_custom;
++    std::uint32_t audio_flags;  ///< bitset of audio::config_t::flags_e
++    std::string input_session_id;  ///< keeps the source's virtual devices tied to this client
++  };
++
++  struct target_t {
++    std::string output_name;
++    std::string adapter_name;  ///< empty = none
++  };
++
++  struct frame_t {
++    msg_e type;
++    std::vector<std::uint8_t> payload;
++  };
++
++  /**
++   * @brief Run one overlapped operation and wait for it.
++   *
++   * @param handle The handle the operation runs on (opened or created with FILE_FLAG_OVERLAPPED).
++   * @param event A manual-reset event owned by the calling thread.
++   * @param start Starts the operation with the OVERLAPPED it is given (ReadFile, WriteFile, ConnectNamedPipe).
++   * @param transferred Bytes transferred, on success.
++   */
++  bool overlapped_io(void *handle, void *event, const std::function<int(::_OVERLAPPED *)> &start, unsigned long &transferred);
++
++  /**
++   * @brief One end of a local duplex pipe.
++   *
++   * recv() runs on one reader thread. send() only queues: a writer thread owned by the link does the
++   * blocking writes, in order, so no caller ever blocks on a peer that is slow to read (the endpoint
++   * sends while holding its state lock, and a source link carries frames larger than a pipe buffer).
++   *
++   * The handle must be overlapped (FILE_FLAG_OVERLAPPED): Windows serializes all I/O on a synchronous
++   * handle, so a read waiting for the peer would hold up every write on the same handle.
++   */
++  class link_t {
++  public:
++    /**
++     * @param handle An open pipe handle; the link owns it.
++     * @param server_end True for a pipe server end: close() disconnects the pipe, which ends a read
++     *        or write in progress on either side and fails any later one at once.
++     */
++    link_t(void *handle, bool server_end);
++    ~link_t();
++    link_t(const link_t &) = delete;
++    link_t &operator=(const link_t &) = delete;
++
++    /// @return false once the link is closed or broken.
++    bool send(msg_e type, const void *data = nullptr, std::size_t size = 0);
++
++    bool send(msg_e type, const std::vector<std::uint8_t> &payload) {
++      return send(type, payload.data(), payload.size());
++    }
++
++    /// @return nullopt once the link is closed or broken.
++    std::optional<frame_t> recv();
++
++    /**
++     * @brief Wait for a client to connect on a server-end pipe, synchronized with link closure.
++     *
++     * Runs on the reader thread before recv() (reuses read_event_). Checks closed_ and issues
++     * non-blocking overlapped ConnectNamedPipe under lock_ so a racing finish() or close() either
++     * fails accept() immediately or cancels the queued ConnectNamedPipe IRP cleanly.
++     *
++     * @param error Optional Win32 error code on failure (ERROR_OPERATION_ABORTED if already closed).
++     * @return true once connected, false if the link closed or ConnectNamedPipe failed.
++     */
++    bool accept(unsigned long *error = nullptr);
++
++    /**
++     * @brief Write what is queued, wait until the peer has read it, then disconnect (server end only).
++     *
++     * Used to release a source: its STOP must arrive before the link ends, and a pipe disconnect
++     * discards unread data. Sends after this fail.
++     */
++    void finish();
++
++    /// Stop writing now and wake the peer. The handle stays open until the link is destroyed.
++    void close();
++
++    void *handle() const {
++      return handle_;
++    }
++
++  private:
++    bool read_exact(void *dst, std::size_t size);
++    bool write_all(const void *src, std::size_t size);
++    void write_loop();
++
++    void *handle_;
++    bool server_end_;
++    void *read_event_;  ///< the reader thread's OVERLAPPED event
++    void *write_event_;  ///< the writer thread's OVERLAPPED event
++    std::mutex lock_;
++    std::condition_variable cv_;
++    std::deque<std::vector<std::uint8_t>> queue_;
++    bool finishing_ = false;
++    bool closed_ = false;
++    std::thread writer_;
++  };
++
++  std::vector<std::uint8_t> encode(const start_t &start);
++  std::optional<start_t> decode_start(const std::vector<std::uint8_t> &payload);
++
++  std::vector<std::uint8_t> encode(const target_t &target);
++  /// @param payload A RETARGET_SOURCE payload, or a RETARGET payload after its u64 epoch.
++  std::optional<target_t> decode_target(const std::uint8_t *data, std::size_t size);
++
++  /// Rebuild the audio::config_t that audio::capture expects.
++  audio::config_t audio_config(const start_t &start);
++
++  /// [u64 value][utf-8 text], as SOURCE_LOST and END carry.
++  std::vector<std::uint8_t> u64_and_text(std::uint64_t value, std::string_view text);
++
++  /// A trivially copyable T from exactly sizeof(T) bytes (T need not be default-constructible).
++  template<class T>
++  std::optional<T> pod(const std::vector<std::uint8_t> &payload) {
++    static_assert(std::is_trivially_copyable_v<T>);
++    if (payload.size() != sizeof(T)) {
++      return std::nullopt;
++    }
++    std::array<std::uint8_t, sizeof(T)> bytes;
++    std::memcpy(bytes.data(), payload.data(), sizeof(T));
++    return std::bit_cast<T>(bytes);
++  }
++
++  /// The first sizeof(T) bytes of a payload.
++  template<class T>
++  std::optional<T> pod_prefix(const std::vector<std::uint8_t> &payload) {
++    static_assert(std::is_trivially_copyable_v<T>);
++    if (payload.size() < sizeof(T)) {
++      return std::nullopt;
++    }
++    std::array<std::uint8_t, sizeof(T)> bytes;
++    std::memcpy(bytes.data(), payload.data(), sizeof(T));
++    return std::bit_cast<T>(bytes);
++  }
++}  // namespace split::wire
+diff --git a/src/stream.cpp b/src/stream.cpp
+index 1291c9c6..9b260167 100644
+--- a/src/stream.cpp
++++ b/src/stream.cpp
+@@ -31,6 +31,7 @@ extern "C" {
+ #include "network.h"
+ #include "platform/common.h"
+ #include "process.h"
++#include "split/endpoint.h"
+ #include "stream.h"
+ #include "sync.h"
+ #include "system_tray.h"
+@@ -1193,6 +1194,10 @@ namespace stream {
+     server->map(packetTypes[IDX_REQUEST_IDR_FRAME], [&](session_t *session, const std::string_view &payload) {
+       BOOST_LOG(debug) << "type [IDX_REQUEST_IDR_FRAME]"sv;
+ 
++      if (split::endpoint()) {
++        split::on_idr(session);
++        return;
++      }
+       session->video.idr_events->raise(true);
+     });
+ 
+@@ -1206,6 +1211,10 @@ namespace stream {
+         << "firstFrame [" << firstFrame << ']' << std::endl
+         << "lastFrame [" << lastFrame << ']';
+ 
++      if (split::endpoint()) {
++        split::on_rfi(session, firstFrame, lastFrame);
++        return;
++      }
+       session->video.invalidate_ref_frames_events->raise(std::make_pair(firstFrame, lastFrame));
+     });
+ 
+@@ -1232,7 +1241,11 @@ namespace stream {
+         std::copy(payload.end() - 16, payload.end(), std::begin(iv));
+       }
+ 
+-      input::passthrough(session->input, std::move(plaintext));
++      if (split::endpoint()) {
++        split::on_input(session, std::move(plaintext));
++      } else {
++        input::passthrough(session->input, std::move(plaintext));
++      }
+     });
+ 
+     server->map(packetTypes[IDX_ENCRYPTED], [server](session_t *session, const std::string_view &payload) {
+@@ -1295,7 +1308,11 @@ namespace stream {
+       // IDX_INPUT_DATA callback will attempt to decrypt unencrypted data, therefore we need pass it directly
+       if (type == packetTypes[IDX_INPUT_DATA]) {
+         plaintext.erase(std::begin(plaintext), std::begin(plaintext) + 4);
+-        input::passthrough(session->input, std::move(plaintext));
++        if (split::endpoint()) {
++          split::on_input(session, std::move(plaintext));
++        } else {
++          input::passthrough(session->input, std::move(plaintext));
++        }
+       } else {
+         server->call(type, session, next_payload, true);
+       }
+@@ -2146,6 +2163,16 @@ namespace stream {
+     auto address = session->video.peer.address();
+     session->video.qos = platf::enable_socket_qos(ref->video_sock.native_handle(), address, session->video.peer.port(), platf::qos_data_type_e::video, session->config.videoQosType != 0);
+ 
++    if (split::endpoint()) {
++      // The attached source captures; this thread only keeps the session routed to it.
++      split::session_started(session, session->mail, session->config, session->input_session_id, [session]() {
++        session::stop(*session);
++      });
++      session->shutdown_event->view();
++      split::session_ended(session);
++      return;
++    }
++
+     BOOST_LOG(debug) << "Start capturing Video"sv;
+     video::capture(session->mail, session->config.monitor, session);
+   }
+@@ -2173,6 +2200,12 @@ namespace stream {
+     auto address = session->audio.peer.address();
+     session->audio.qos = platf::enable_socket_qos(ref->audio_sock.native_handle(), address, session->audio.peer.port(), platf::qos_data_type_e::audio, session->config.audioQosType != 0);
+ 
++    if (split::endpoint()) {
++      // Audio packets arrive from the source link; nothing to do here but live as long as the session.
++      session->shutdown_event->view();
++      return;
++    }
++
+     BOOST_LOG(debug) << "Start capturing Audio"sv;
+     audio::capture(session->mail, session->config.audio, session);
+   }
+@@ -2232,9 +2265,11 @@ namespace stream {
+       session.audioThread.join();
+       BOOST_LOG(debug) << "Waiting for control to end..."sv;
+       session.controlEnd.view();
+-      // Reset input on session stop to avoid stuck repeated keys
++      // Reset input on session stop to avoid stuck repeated keys (an endpoint's source does its own)
+       BOOST_LOG(debug) << "Resetting Input..."sv;
+-      input::reset(session.input);
++      if (!split::endpoint()) {
++        input::reset(session.input);
++      }
+ 
+       // If this is the last session, invoke the platform callbacks
+       if (--running_sessions == 0) {
+@@ -2246,10 +2281,12 @@ namespace stream {
+         } else {
+           // We have no app running and also no clients anymore.
+           revert_display_config = true;
+-          input::terminate_gamepads();
++          if (!split::endpoint()) {
++            input::terminate_gamepads();
++          }
+         }
+ 
+-        if (revert_display_config) {
++        if (revert_display_config && !split::endpoint()) {
+           display_device::revert_configuration();
+         }
+ 
+@@ -2263,7 +2300,9 @@ namespace stream {
+      * @brief Start the audio, video, and control workers for a streaming session.
+      */
+     int start(session_t &session, const std::string &addr_string) {
+-      session.input = input::alloc(session.mail, session.input_session_id);
++      if (!split::endpoint()) {
++        session.input = input::alloc(session.mail, session.input_session_id);
++      }
+ 
+       session.broadcast_ref = broadcast.ref();
+       if (!session.broadcast_ref) {
+diff --git a/src/stream.h b/src/stream.h
+index c0b0f962..eb3ef98d 100644
+--- a/src/stream.h
++++ b/src/stream.h
+@@ -22,6 +22,9 @@ namespace stream {
+ 
+   struct session_t;
+ 
++  /// Apply one encoded-byte replacement (used by the broadcast thread, and by a source before relaying).
++  std::vector<uint8_t> replace(const std::string_view &original, const std::string_view &old, const std::string_view &_new);
++
+   /**
+    * @brief Stream configuration shared by capture and network senders.
+    */
+diff --git a/src/video.cpp b/src/video.cpp
+index 9f52ca5b..f370e491 100644
+--- a/src/video.cpp
++++ b/src/video.cpp
+@@ -37,6 +37,8 @@ extern "C" {
+ #include "logging.h"
+ #include "nvenc/nvenc_encoder.h"
+ #include "platform/common.h"
++#include "split/endpoint.h"
++#include "split/probe_cache.h"
+ #include "sync.h"
+ #include "video.h"
+ 
+@@ -3948,6 +3950,24 @@ namespace video {
+     return validate_encoder_impl(encoder, expect_failure, nullptr);
+   }
+ 
++  void invalidate_encoder_probe_cache() {
++    force_encoder_reprobe.store(true, std::memory_order_release);
++    const std::uint64_t active_luid = chosen_encoder_adapter_luid.load(std::memory_order_acquire);
++    if (active_luid != 0) {
++      const auto path = split::probe_cache::cache_path_for(config::sunshine.log_file, active_luid);
++      split::probe_cache::invalidate(path);
++      BOOST_LOG(info) << "Invalidated encoder probe cache for adapter LUID 0x"sv << util::hex(active_luid).to_string_view();
++    }
++    const auto target = current_display_target();
++    const auto mapped_output = display_device::map_output_name(target.output_name);
++    if (const auto id = split::probe_cache::query_adapter_identity(target.adapter_name, mapped_output);
++        id && id->luid != 0 && id->luid != active_luid) {
++      const auto path = split::probe_cache::cache_path_for(config::sunshine.log_file, id->luid);
++      split::probe_cache::invalidate(path);
++      BOOST_LOG(info) << "Invalidated encoder probe cache for target adapter LUID 0x"sv << util::hex(id->luid).to_string_view();
++    }
++  }
++
+   int probe_encoders() {
+     if (!allow_encoder_probing()) {
+       // Error already logged
+@@ -3962,6 +3982,73 @@ namespace video {
+       return 0;
+     }
+ 
++    // OWE-678 (h7 r4): for split::source launches, look up an adapter-keyed encoder probe cache
++    // before running the 10-entry trial matrix. Any hardware/driver/config/build change or
++    // explicit `force_encoder_reprobe` bypasses the cache and runs a full probe.
++    const bool use_probe_cache = split::source();
++    std::optional<split::probe_cache::adapter_identity_t> cache_adapter;
++    std::optional<split::probe_cache::cache_key_t> cache_key;
++    std::filesystem::path cache_path;
++    if (use_probe_cache) {
++      const auto target = current_display_target();
++      const auto mapped_output = display_device::map_output_name(target.output_name);
++      cache_adapter = split::probe_cache::query_adapter_identity(target.adapter_name, mapped_output);
++      if (cache_adapter && cache_adapter->luid != 0) {
++        cache_key = split::probe_cache::make_key(*cache_adapter);
++        cache_path = split::probe_cache::cache_path_for(config::sunshine.log_file, cache_adapter->luid);
++      }
++    }
++
++    auto decode_caps = [](std::uint32_t mask) {
++      std::bitset<encoder_t::MAX_FLAGS> bits;
++      for (int i = 0; i < encoder_t::MAX_FLAGS; ++i) {
++        if ((mask & (1u << i)) != 0) {
++          bits.set(i);
++        }
++      }
++      return bits;
++    };
++
++    if (use_probe_cache && !reprobe_requested && cache_key && !cache_path.empty()) {
++      if (const auto cached = split::probe_cache::load(cache_path, *cache_key)) {
++        encoder_t *matched = nullptr;
++        for (auto *enc : encoders) {
++          if (enc->name == cached->chosen_encoder_name && !(enc->flags & ALWAYS_REPROBE)) {
++            matched = enc;
++            break;
++          }
++        }
++        const bool flags_valid =
++          matched != nullptr &&
++          (cached->h264_flags & (1u << encoder_t::PASSED)) != 0 &&
++          cached->active_hevc_mode >= 0 && cached->active_hevc_mode <= 5 &&
++          cached->active_av1_mode >= 0 && cached->active_av1_mode <= 5 &&
++          cached->ref_frames_invalidation == static_cast<bool>(matched->flags & REF_FRAMES_INVALIDATION);
++        if (flags_valid) {
++          matched->h264.capabilities = decode_caps(cached->h264_flags);
++          matched->hevc.capabilities = decode_caps(cached->hevc_flags);
++          matched->av1.capabilities = decode_caps(cached->av1_flags);
++          chosen_encoder = matched;
++          chosen_encoder_adapter_luid.store(cached->key.adapter_luid, std::memory_order_release);
++          {
++            std::lock_guard lock {live_encoder_caps_mutex};
++            live_encoder_caps_cache.clear();
++          }
++          active_hevc_mode = cached->active_hevc_mode;
++          active_av1_mode = cached->active_av1_mode;
++          last_encoder_probe_supported_ref_frames_invalidation = cached->ref_frames_invalidation;
++          last_encoder_probe_supported_yuv444_for_codec[0] = matched->h264[encoder_t::PASSED] && matched->h264[encoder_t::YUV444];
++          last_encoder_probe_supported_yuv444_for_codec[1] = matched->hevc[encoder_t::PASSED] && matched->hevc[encoder_t::YUV444];
++          last_encoder_probe_supported_yuv444_for_codec[2] = matched->av1[encoder_t::PASSED] && matched->av1[encoder_t::YUV444];
++          (void) platf::needs_encoder_reenumeration();
++          BOOST_LOG(info) << "Restored cached encoder ["sv << matched->name
++                          << "] for adapter LUID 0x"sv << util::hex(cached->key.adapter_luid).to_string_view()
++                          << " (hevc_mode="sv << active_hevc_mode << ", av1_mode="sv << active_av1_mode << ')';
++          return 0;
++        }
++      }
++    }
++
+     // Restart encoder selection
+     auto previous_encoder = chosen_encoder;
+     chosen_encoder = nullptr;
+@@ -4110,6 +4197,9 @@ namespace video {
+     }
+ 
+     if (chosen_encoder == nullptr) {
++      if (use_probe_cache && !cache_path.empty()) {
++        split::probe_cache::invalidate(cache_path);
++      }
+       const auto target = current_display_target();
+       const auto output_name {display_device::map_output_name(target.output_name)};
+       BOOST_LOG(fatal) << "Unable to find display or encoder during startup."sv;
+@@ -4198,6 +4288,24 @@ namespace video {
+       BOOST_LOG(debug) << "ENCODER STATUS ACTIVE_AV1_MODE: "sv << active_av1_mode;
+     }
+ 
++    if (use_probe_cache && cache_key && !cache_path.empty() && !(encoder.flags & ALWAYS_REPROBE) &&
++        probed_adapter_luid != 0 && probed_adapter_luid == cache_key->adapter_luid) {
++      split::probe_cache::cache_entry_t entry;
++      entry.schema_version = split::probe_cache::SCHEMA_VERSION;
++      entry.key = *cache_key;
++      entry.chosen_encoder_name = std::string {encoder.name};
++      entry.h264_flags = static_cast<std::uint32_t>(encoder.h264.capabilities.to_ulong());
++      entry.hevc_flags = static_cast<std::uint32_t>(encoder.hevc.capabilities.to_ulong());
++      entry.av1_flags = static_cast<std::uint32_t>(encoder.av1.capabilities.to_ulong());
++      entry.active_hevc_mode = active_hevc_mode;
++      entry.active_av1_mode = active_av1_mode;
++      entry.ref_frames_invalidation = last_encoder_probe_supported_ref_frames_invalidation;
++      if (split::probe_cache::save(cache_path, entry)) {
++        BOOST_LOG(info) << "Saved encoder probe cache ["sv << encoder.name
++                        << "] for adapter LUID 0x"sv << util::hex(probed_adapter_luid).to_string_view();
++      }
++    }
++
+     return 0;
+   }
+ 
+diff --git a/src/video.h b/src/video.h
+index 9235d5a0..69785878 100644
+--- a/src/video.h
++++ b/src/video.h
+@@ -853,6 +853,12 @@ namespace video {
+    */
+   int probe_encoders();
+ 
++  /**
++   * @brief Invalidate any persisted split-source encoder probe cache for the active adapter and
++   *        force a full re-probe on the next `probe_encoders()` call.
++   */
++  void invalidate_encoder_probe_cache();
++
+   // Several NTSC standard refresh rates are hardcoded here, because their
+   // true rate requires a denominator of 1001. ffmpeg's av_d2q() would assume it could
+   // reduce 29.97 to 2997/100 but this would be slightly wrong. We also include
+diff --git a/tests/integration/test_config_consistency.cpp b/tests/integration/test_config_consistency.cpp
+index 5b3cf40d..8055cbf7 100644
+--- a/tests/integration/test_config_consistency.cpp
++++ b/tests/integration/test_config_consistency.cpp
+@@ -448,7 +448,10 @@ TEST_F(ConfigConsistencyTest, AllConfigOptionsExistInAllFiles) {
+ 
+   // Options that are internal/special and shouldn't be in UI/docs
+   const std::set<std::string, std::less<>> internalOptions = {
+-    "flags"  // Internal config flags, not user-configurable
++    "flags",  // Internal config flags, not user-configurable
++    // Hydra patch 0006: set only by the Hydra service that launches an endpoint, never by a user
++    "split_role",
++    "split_attach_pipe",
+   };
+ 
+   std::vector<std::string> missingFromFiles;
+@@ -660,7 +663,10 @@ TEST_F(ConfigConsistencyTest, TestFrameworkDetectsMissingOptions) {
+ 
+   // Options that are internal/special and shouldn't be in UI/docs
+   std::set<std::string, std::less<>> internalOptions = {
+-    "flags"  // Internal config flags, not user-configurable
++    "flags",  // Internal config flags, not user-configurable
++    // Hydra patch 0006: set only by the Hydra service that launches an endpoint, never by a user
++    "split_role",
++    "split_attach_pipe",
+   };
+ 
+   std::vector<std::string> missingFromFiles;
+diff --git a/tests/unit/test_split.cpp b/tests/unit/test_split.cpp
+new file mode 100644
+index 00000000..38b9d445
+--- /dev/null
++++ b/tests/unit/test_split.cpp
+@@ -0,0 +1,574 @@
++/**
++ * @file tests/unit/test_split.cpp
++ * @brief Tests for the endpoint/source split wire format and pipe link (Hydra patch 0006).
++ */
++#ifdef _WIN32
++
++  // standard includes
++  #include <atomic>
++  #include <chrono>
++  #include <future>
++  #include <string>
++  #include <thread>
++  #include <utility>
++
++  // platform includes
++  // winsock2.h must come before windows.h
++  #include <winsock2.h>
++  #include <windows.h>
++
++  // lib includes
++  #include <gtest/gtest.h>
++
++  // local includes
++  #include "src/split/handoff.h"
++  #include "src/split/probe_cache.h"
++  #include "src/split/source.h"
++  #include "src/split/wire.h"
++
++using namespace split::wire;
++
++namespace {
++  /// A connected duplex pipe pair, as the Hydra service makes one per source.
++  struct pipe_pair_t {
++    HANDLE server = INVALID_HANDLE_VALUE;
++    HANDLE client = INVALID_HANDLE_VALUE;
++
++    pipe_pair_t() {
++      static std::atomic<int> n {0};
++      auto name = L"\\\\.\\pipe\\sunshine-split-test-" + std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(n++);
++      // Both ends overlapped, as the contract requires of the service and as the roles open theirs.
++      server = CreateNamedPipeW(name.c_str(), PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE | FILE_FLAG_OVERLAPPED, PIPE_TYPE_BYTE | PIPE_REJECT_REMOTE_CLIENTS, 1, 1 << 16, 1 << 16, 0, nullptr);
++      client = CreateFileW(name.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, nullptr);
++    }
++  };
++}  // namespace
++
++TEST(SplitWireTest, StartRoundTrip) {
++  start_t start {};
++  start.run = 7;
++  start.video.width = 2560;
++  start.video.height = 1440;
++  start.video.videoFormat = 1;
++  start.video.dynamicRange = 1;
++  start.audio_packet_duration = 5;
++  start.audio_channels = 6;
++  start.audio_custom.mapping[5] = 3;
++  start.audio_flags = 0b101;
++  start.input_session_id = "client-cert-id";
++
++  auto decoded = decode_start(encode(start));
++  ASSERT_TRUE(decoded);
++  EXPECT_EQ(decoded->run, 7u);
++  EXPECT_EQ(decoded->video.width, 2560);
++  EXPECT_EQ(decoded->video.height, 1440);
++  EXPECT_EQ(decoded->video.videoFormat, 1);
++  EXPECT_EQ(decoded->video.dynamicRange, 1);
++  EXPECT_EQ(decoded->audio_channels, 6);
++  EXPECT_EQ(decoded->audio_custom.mapping[5], 3);
++  EXPECT_EQ(audio_config(*decoded).flags.to_ulong(), 0b101u);
++  EXPECT_EQ(decoded->input_session_id, "client-cert-id");
++
++  EXPECT_FALSE(decode_start(std::vector<std::uint8_t>(3)));
++}
++
++TEST(SplitWireTest, TargetRoundTripAndTruncation) {
++  target_t target {"{8a2b-uuid}", "NVIDIA GeForce RTX 5090"};
++  auto bytes = encode(target);
++  auto decoded = decode_target(bytes.data(), bytes.size());
++  ASSERT_TRUE(decoded);
++  EXPECT_EQ(decoded->output_name, target.output_name);
++  EXPECT_EQ(decoded->adapter_name, target.adapter_name);
++
++  auto empty_adapter = encode(target_t {"\\\\.\\DISPLAY3", ""});
++  decoded = decode_target(empty_adapter.data(), empty_adapter.size());
++  ASSERT_TRUE(decoded);
++  EXPECT_TRUE(decoded->adapter_name.empty());
++
++  EXPECT_FALSE(decode_target(bytes.data(), bytes.size() - 1));
++  bytes.push_back(0);
++  EXPECT_FALSE(decode_target(bytes.data(), bytes.size()));
++}
++
++TEST(SplitWireTest, LinkCarriesMessagesInOrder) {
++  pipe_pair_t pipe;
++  ASSERT_NE(pipe.server, INVALID_HANDLE_VALUE);
++  ASSERT_NE(pipe.client, INVALID_HANDLE_VALUE);
++  link_t server {pipe.server, true};
++  link_t client {pipe.client, false};
++
++  // Larger than the pipe buffer: send() must not block, the writer thread does.
++  std::vector<std::uint8_t> big(1 << 20, 0x5a);
++  ASSERT_TRUE(server.send(msg_e::VIDEO, big));
++  ASSERT_TRUE(server.send(msg_e::IDR));
++  ASSERT_TRUE(server.send(msg_e::SOURCE_LOST, u64_and_text(9, "gone")));
++
++  auto a = client.recv();
++  ASSERT_TRUE(a);
++  EXPECT_EQ(a->type, msg_e::VIDEO);
++  EXPECT_EQ(a->payload, big);
++  auto b = client.recv();
++  ASSERT_TRUE(b);
++  EXPECT_EQ(b->type, msg_e::IDR);
++  EXPECT_TRUE(b->payload.empty());
++  auto c = client.recv();
++  ASSERT_TRUE(c);
++  EXPECT_EQ(pod_prefix<std::uint64_t>(c->payload).value_or(0), 9u);
++  EXPECT_EQ(std::string(c->payload.begin() + 8, c->payload.end()), "gone");
++}
++
++// A link waiting in recv() must still send: on a synchronous handle Windows serializes the two, and a
++// source waiting for the endpoint's next message would hold its frames back.
++TEST(SplitWireTest, SendsWhileItsReaderWaits) {
++  pipe_pair_t pipe;
++  link_t source {pipe.client, false};
++  link_t endpoint {pipe.server, true};
++
++  auto waiting = std::async(std::launch::async, [&source]() {
++    return source.recv();
++  });
++  std::this_thread::sleep_for(std::chrono::milliseconds(100));  // let recv() block first
++
++  ASSERT_TRUE(source.send(msg_e::VIDEO, std::vector<std::uint8_t>(3, 7)));
++  auto frame = std::async(std::launch::async, [&endpoint]() {
++    return endpoint.recv();
++  });
++  const bool delivered = frame.wait_for(std::chrono::seconds(5)) == std::future_status::ready;
++  EXPECT_TRUE(delivered) << "a send waited behind the link's own pending read";
++  if (delivered) {
++    auto f = frame.get();
++    ASSERT_TRUE(f);
++    EXPECT_EQ(f->type, msg_e::VIDEO);
++  }
++
++  // Unblock the waiting reader the normal way.
++  ASSERT_TRUE(endpoint.send(msg_e::IDR));
++  ASSERT_EQ(waiting.wait_for(std::chrono::seconds(5)), std::future_status::ready);
++  auto idr = waiting.get();
++  ASSERT_TRUE(idr);
++  EXPECT_EQ(idr->type, msg_e::IDR);
++  if (!delivered) {
++    endpoint.close();
++  }
++}
++
++TEST(SplitWireTest, FinishDeliversThenEnds) {
++  pipe_pair_t pipe;
++  link_t server {pipe.server, true};
++  link_t client {pipe.client, false};
++
++  server.send(msg_e::STOP);
++  server.finish();
++  EXPECT_FALSE(server.send(msg_e::IDR));
++
++  auto stop = client.recv();
++  ASSERT_TRUE(stop);
++  EXPECT_EQ(stop->type, msg_e::STOP);
++  // The server disconnected after STOP was read: the source sees the end of its link.
++  EXPECT_FALSE(client.recv());
++}
++
++TEST(SplitWireTest, OversizedLengthBreaksTheLink) {
++  pipe_pair_t pipe;
++  link_t client {pipe.client, false};
++  const std::uint32_t head[2] {(std::uint32_t) msg_e::VIDEO, MAX_PAYLOAD + 1};
++  auto event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
++  unsigned long put = 0;
++  ASSERT_TRUE(overlapped_io(pipe.server, event, [&](OVERLAPPED *ov) {
++    return WriteFile(pipe.server, head, sizeof(head), nullptr, ov);
++  }, put));
++  CloseHandle(event);
++  EXPECT_FALSE(client.recv());
++  CloseHandle(pipe.server);
++}
++
++TEST(SplitWireTest, SourceProbeGateSkipsInitialAndReprobesOnRetargetOrFailure) {
++  split::probe_gate_t gate;
++  int calls = 0;
++
++  // Fresh source already probed in main(): initial START must skip probing.
++  EXPECT_FALSE(gate.needed());
++  EXPECT_TRUE(gate.ensure_probed([&]() {
++    ++calls;
++    return 0;
++  }));
++  EXPECT_EQ(calls, 0);
++
++  // RETARGET_SOURCE or unexpected capture exit marks a re-probe needed.
++  gate.mark_needed();
++  EXPECT_TRUE(gate.needed());
++
++  // Failed re-probe must leave needed set so a subsequent START retries.
++  EXPECT_FALSE(gate.ensure_probed([&]() {
++    ++calls;
++    return -1;
++  }));
++  EXPECT_EQ(calls, 1);
++  EXPECT_TRUE(gate.needed());
++
++  // Successful re-probe clears needed; a following START skips again.
++  EXPECT_TRUE(gate.ensure_probed([&]() {
++    ++calls;
++    return 0;
++  }));
++  EXPECT_EQ(calls, 2);
++  EXPECT_FALSE(gate.needed());
++
++  EXPECT_TRUE(gate.ensure_probed([&]() {
++    ++calls;
++    return 0;
++  }));
++  EXPECT_EQ(calls, 2);
++}
++
++TEST(SplitWireTest, AcceptSucceedsOnConnectedAndPendingPipe) {
++  // Already-connected pipe (ERROR_PIPE_CONNECTED) + recv() reusing read_event_.
++  {
++    pipe_pair_t pipe;
++    ASSERT_NE(pipe.server, INVALID_HANDLE_VALUE);
++    ASSERT_NE(pipe.client, INVALID_HANDLE_VALUE);
++    link_t server {pipe.server, true};
++    link_t client {pipe.client, false};
++
++    unsigned long err = 0;
++    ASSERT_TRUE(server.accept(&err));
++    ASSERT_TRUE(client.send(msg_e::IDR));
++    auto frame = server.recv();
++    ASSERT_TRUE(frame);
++    EXPECT_EQ(frame->type, msg_e::IDR);
++  }
++
++  // Pending pipe (ERROR_IO_PENDING -> client connects) + recv() reusing read_event_.
++  {
++    static std::atomic<int> n {0};
++    auto name = L"\\\\.\\pipe\\sunshine-split-pending-" + std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(n++);
++    HANDLE server_handle = CreateNamedPipeW(name.c_str(), PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE | FILE_FLAG_OVERLAPPED, PIPE_TYPE_BYTE | PIPE_REJECT_REMOTE_CLIENTS, 1, 1 << 16, 1 << 16, 0, nullptr);
++    ASSERT_NE(server_handle, INVALID_HANDLE_VALUE);
++
++    link_t server {server_handle, true};
++    auto accepting = std::async(std::launch::async, [&server]() {
++      unsigned long err = 0;
++      return server.accept(&err);
++    });
++
++    HANDLE client_handle = CreateFileW(name.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, nullptr);
++    if (client_handle == INVALID_HANDLE_VALUE) {
++      server.close();
++      accepting.wait();
++    }
++    ASSERT_NE(client_handle, INVALID_HANDLE_VALUE);
++    link_t client {client_handle, false};
++
++    ASSERT_EQ(accepting.wait_for(std::chrono::seconds(5)), std::future_status::ready);
++    ASSERT_TRUE(accepting.get());
++    ASSERT_TRUE(client.send(msg_e::IDR));
++    auto frame = server.recv();
++    ASSERT_TRUE(frame);
++    EXPECT_EQ(frame->type, msg_e::IDR);
++  }
++}
++
++TEST(SplitWireTest, FinishBeforeConnectCancelsPendingConnect) {
++  static std::atomic<int> n {0};
++  auto name = L"\\\\.\\pipe\\sunshine-split-unconn-" + std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(n++);
++  HANDLE server_handle = CreateNamedPipeW(name.c_str(), PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE | FILE_FLAG_OVERLAPPED, PIPE_TYPE_BYTE | PIPE_REJECT_REMOTE_CLIENTS, 1, 1 << 16, 1 << 16, 0, nullptr);
++  ASSERT_NE(server_handle, INVALID_HANDLE_VALUE);
++
++  link_t server {server_handle, true};
++  auto connecting = std::async(std::launch::async, [&server]() {
++    unsigned long err = 0;
++    const bool ok = server.accept(&err);
++    return std::pair {ok, err};
++  });
++  std::this_thread::sleep_for(std::chrono::milliseconds(50));
++
++  server.send(msg_e::STOP);
++  server.finish();
++
++  const bool finished = connecting.wait_for(std::chrono::seconds(5)) == std::future_status::ready;
++  if (!finished) {
++    server.close();
++  }
++  ASSERT_TRUE(finished);
++  auto [ok, err] = connecting.get();
++  EXPECT_FALSE(ok);
++  EXPECT_EQ(err, (unsigned long) ERROR_OPERATION_ABORTED);
++}
++
++TEST(SplitWireTest, FinishBeforeAcceptFailsImmediatelyOnConnectedPipe) {
++  pipe_pair_t pipe;
++  ASSERT_NE(pipe.server, INVALID_HANDLE_VALUE);
++  ASSERT_NE(pipe.client, INVALID_HANDLE_VALUE);
++  link_t server {pipe.server, true};
++  link_t client {pipe.client, false};
++
++  ASSERT_TRUE(server.send(msg_e::STOP));
++  server.finish();
++
++  // Deterministic barrier (no sleep): client reading STOP then EOF proves write_loop() already
++  // flushed, set closed_, cancelled I/O, and called DisconnectNamedPipe on the server handle.
++  auto stop = client.recv();
++  ASSERT_TRUE(stop);
++  EXPECT_EQ(stop->type, msg_e::STOP);
++  EXPECT_FALSE(client.recv());
++
++  // accept() must observe closed_ and fail immediately rather than re-arming PIPE_LISTENING.
++  auto accepting = std::async(std::launch::async, [&server]() {
++    unsigned long err = 0;
++    const bool ok = server.accept(&err);
++    return std::pair {ok, err};
++  });
++  const bool finished = accepting.wait_for(std::chrono::seconds(5)) == std::future_status::ready;
++  if (!finished) {
++    server.close();
++  }
++  ASSERT_TRUE(finished) << "accept() blocked on a disconnected server pipe after finish()";
++  auto [ok, err] = accepting.get();
++  EXPECT_FALSE(ok);
++  EXPECT_EQ(err, (unsigned long) ERROR_OPERATION_ABORTED);
++}
++
++TEST(SplitWireTest, FinishBeforeAcceptFailsImmediatelyOnUnconnectedPipe) {
++  static std::atomic<int> n {0};
++  auto name = L"\\\\.\\pipe\\sunshine-split-unconn-after-" + std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(n++);
++  HANDLE server_handle = CreateNamedPipeW(name.c_str(), PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE | FILE_FLAG_OVERLAPPED, PIPE_TYPE_BYTE | PIPE_REJECT_REMOTE_CLIENTS, 1, 1 << 16, 1 << 16, 0, nullptr);
++  ASSERT_NE(server_handle, INVALID_HANDLE_VALUE);
++
++  link_t server {server_handle, true};
++  ASSERT_TRUE(server.send(msg_e::STOP));
++  server.finish();
++
++  // Deterministic (no sleep): whichever ordering wins between write_loop() failing WriteFile and
++  // accept() issuing ConnectNamedPipe, accept() must fail promptly with ERROR_OPERATION_ABORTED.
++  auto run_accept = [&server]() {
++    auto accepting = std::async(std::launch::async, [&server]() {
++      unsigned long err = 0;
++      const bool ok = server.accept(&err);
++      return std::pair {ok, err};
++    });
++    const bool finished = accepting.wait_for(std::chrono::seconds(5)) == std::future_status::ready;
++    if (!finished) {
++      server.close();
++    }
++    EXPECT_TRUE(finished) << "accept() blocked on an unconnected pipe after finish()";
++    if (!finished) {
++      accepting.wait();
++      return std::pair {true, 0ul};
++    }
++    return accepting.get();
++  };
++
++  auto [ok1, err1] = run_accept();
++  EXPECT_FALSE(ok1);
++  EXPECT_EQ(err1, (unsigned long) ERROR_OPERATION_ABORTED);
++
++  // After the first call returns ERROR_OPERATION_ABORTED, closed_ is guaranteed true and
++  // CancelIoEx has already run: a second call deterministically exercises the post-exit path.
++  auto [ok2, err2] = run_accept();
++  EXPECT_FALSE(ok2);
++  EXPECT_EQ(err2, (unsigned long) ERROR_OPERATION_ABORTED);
++}
++
++TEST(SplitProbeCacheTest, PathSharesHydraWorkersRootAndRejectsZeroLuid) {
++  namespace pc = split::probe_cache;
++  EXPECT_TRUE(pc::cache_path_for({}, 0x9130).empty());
++  EXPECT_TRUE(pc::cache_path_for(R"(C:\ProgramData\Hydra\remote-host\vd-workers\slot0\source-a.log)", 0).empty());
++
++  const auto slot0 = pc::cache_path_for(R"(C:\ProgramData\Hydra\remote-host\vd-workers\slot0\source-a.log)", 0x9130);
++  const auto slot1 = pc::cache_path_for(R"(C:\ProgramData\Hydra\remote-host\vd-workers\slot1\source-b.log)", 0x9130);
++  EXPECT_EQ(slot0, slot1);
++  EXPECT_EQ(slot0.filename().string(), "encoder-probe-cache-0000000000009130.json");
++  EXPECT_EQ(slot0.parent_path().filename().string(), "vd-workers");
++
++  // Standalone directory (not vd-workers\slotN) keeps the cache beside its own log file.
++  const auto standalone = pc::cache_path_for(R"(C:\Temp\my-sunshine\sunshine.log)", 0x1234abcd);
++  EXPECT_EQ(standalone.parent_path().filename().string(), "my-sunshine");
++  EXPECT_EQ(standalone.filename().string(), "encoder-probe-cache-000000001234abcd.json");
++}
++
++TEST(SplitProbeCacheTest, SaveLoadHitMismatchCorruptAndInvalidate) {
++  namespace pc = split::probe_cache;
++  const auto temp_dir = std::filesystem::temp_directory_path() /
++                        ("sunshine-probe-cache-test-" + std::to_string(GetCurrentProcessId()));
++  std::error_code ec;
++  std::filesystem::remove_all(temp_dir, ec);
++  ASSERT_TRUE(std::filesystem::create_directories(temp_dir, ec));
++
++  pc::cache_entry_t entry;
++  entry.schema_version = pc::SCHEMA_VERSION;
++  entry.key.build_version = "2026.914.233613-h7+abc123";
++  entry.key.adapter_luid = 0x9130;
++  entry.key.vendor_id = 0x10DE;
++  entry.key.device_id = 0x2B85;
++  entry.key.driver_version = 0x00200000000f1c73ULL;
++  entry.key.requested_encoder = "";
++  entry.key.requested_hevc_mode = 0;
++  entry.key.requested_av1_mode = 0;
++  entry.key.force_video_header_replace = false;
++  entry.key.nvenc_preset = 1;
++  entry.chosen_encoder_name = "nvenc";
++  entry.h264_flags = 0b101011;
++  entry.hevc_flags = 0b111111;
++  entry.av1_flags = 0b000111;
++  entry.active_hevc_mode = 5;
++  entry.active_av1_mode = 3;
++  entry.ref_frames_invalidation = true;
++
++  const auto path = pc::cache_path_for(temp_dir / "source-a.log", entry.key.adapter_luid);
++  ASSERT_FALSE(path.empty());
++
++  // Cold miss before save.
++  EXPECT_FALSE(pc::load(path, entry.key).has_value());
++
++  // Atomic save + exact key hit.
++  ASSERT_TRUE(pc::save(path, entry));
++  const auto loaded = pc::load(path, entry.key);
++  ASSERT_TRUE(loaded.has_value());
++  EXPECT_EQ(*loaded, entry);
++
++  // Any identity mismatch must miss cleanly.
++  {
++    auto k = entry.key;
++    k.adapter_luid = 0x9131;
++    EXPECT_FALSE(pc::load(path, k).has_value());
++  }
++  {
++    auto k = entry.key;
++    k.driver_version += 1;
++    EXPECT_FALSE(pc::load(path, k).has_value());
++  }
++  {
++    auto k = entry.key;
++    k.build_version = "2026.914.233613-h8+def456";
++    EXPECT_FALSE(pc::load(path, k).has_value());
++  }
++  {
++    auto k = entry.key;
++    k.requested_encoder = "amdvce";
++    EXPECT_FALSE(pc::load(path, k).has_value());
++  }
++  {
++    auto k = entry.key;
++    k.requested_hevc_mode = 2;
++    EXPECT_FALSE(pc::load(path, k).has_value());
++  }
++  {
++    auto k = entry.key;
++    k.nvenc_preset = 4;
++    EXPECT_FALSE(pc::load(path, k).has_value());
++  }
++
++  // Corrupt / wrong schema JSON must return nullopt without throwing.
++  EXPECT_FALSE(pc::deserialize("{truncated").has_value());
++  {
++    auto bad_schema = entry;
++    bad_schema.schema_version = 999;
++    EXPECT_FALSE(pc::deserialize(pc::serialize(bad_schema)).has_value());
++  }
++
++  // Fail-safe invalidation removes the cache file so next launch re-probes.
++  ASSERT_TRUE(pc::invalidate(path));
++  EXPECT_FALSE(std::filesystem::exists(path));
++  EXPECT_FALSE(pc::load(path, entry.key).has_value());
++  EXPECT_TRUE(pc::invalidate(path));  // idempotent when already absent
++
++  std::filesystem::remove_all(temp_dir, ec);
++}
++
++TEST(SplitHandoffTest, PromotesPendingOnIdrAndPreservesCurrentUntilReady) {
++  struct mock_att_t {
++    std::uint64_t epoch;
++  };
++  split::handoff_slots_t<mock_att_t> slots;
++
++  auto s1 = std::make_shared<mock_att_t>(mock_att_t {1});
++  auto s2 = std::make_shared<mock_att_t>(mock_att_t {2});
++  auto s3 = std::make_shared<mock_att_t>(mock_att_t {3});
++
++  // Cold attach replaces immediately.
++  auto [r1p, r1c] = slots.attach(s1, false);
++  EXPECT_EQ(r1p, nullptr);
++  EXPECT_EQ(r1c, nullptr);
++  EXPECT_TRUE(slots.is_current(s1));
++  EXPECT_EQ(slots.pending, nullptr);
++  EXPECT_EQ(slots.reported_epoch(), 1u);
++
++  // Same-seat make-before-break while streaming holds s1 delivering and stages s2 as pending.
++  auto [r2p, r2c] = slots.attach(s2, true);
++  EXPECT_EQ(r2p, nullptr);
++  EXPECT_EQ(r2c, nullptr);
++  EXPECT_TRUE(slots.is_current(s1));
++  EXPECT_TRUE(slots.is_pending(s2));
++  EXPECT_EQ(slots.reported_epoch(), 2u);
++  EXPECT_EQ(slots.find_by_epoch(1u), s1);
++  EXPECT_EQ(slots.find_by_epoch(2u), s2);
++
++  // Superseding pending before IDR releases old pending (s2) while leaving current (s1) untouched.
++  auto [r3p, r3c] = slots.attach(s3, true);
++  EXPECT_EQ(r3p, s2);
++  EXPECT_EQ(r3c, nullptr);
++  EXPECT_TRUE(slots.is_current(s1));
++  EXPECT_TRUE(slots.is_pending(s3));
++
++  // Promoting s3 on its first IDR swaps s3 -> current and returns s1 to release.
++  auto old = slots.promote_pending(s3);
++  EXPECT_EQ(old, s1);
++  EXPECT_TRUE(slots.is_current(s3));
++  EXPECT_EQ(slots.pending, nullptr);
++  EXPECT_EQ(slots.reported_epoch(), 3u);
++}
++
++TEST(SplitHandoffTest, FailureDetachAndSessionBoundariesLeaveNoLeaks) {
++  struct mock_att_t {
++    std::uint64_t epoch;
++  };
++  split::handoff_slots_t<mock_att_t> slots;
++
++  auto s1 = std::make_shared<mock_att_t>(mock_att_t {10});
++  auto s2 = std::make_shared<mock_att_t>(mock_att_t {11});
++  auto s3 = std::make_shared<mock_att_t>(mock_att_t {12});
++
++  slots.attach(s1, false);
++  slots.attach(s2, true);
++
++  // Pending failure drops only pending and keeps current streaming undisturbed.
++  const auto drop_pending = slots.drop(s2);
++  EXPECT_TRUE(drop_pending.matched);
++  EXPECT_TRUE(drop_pending.was_pending);
++  EXPECT_FALSE(drop_pending.promoted_pending);
++  EXPECT_TRUE(slots.is_current(s1));
++  EXPECT_EQ(slots.pending, nullptr);
++
++  // Current failure while pending is warming promotes pending instead of going empty.
++  slots.attach(s3, true);
++  const auto drop_current = slots.drop(s1);
++  EXPECT_TRUE(drop_current.matched);
++  EXPECT_FALSE(drop_current.was_pending);
++  EXPECT_TRUE(drop_current.promoted_pending);
++  EXPECT_TRUE(slots.is_current(s3));
++  EXPECT_EQ(slots.pending, nullptr);
++
++  // Cross-seat upfront DETACH clears current; next ATTACH installs cleanly with zero overlap.
++  EXPECT_EQ(slots.detach_by_epoch(12u), s3);
++  EXPECT_EQ(slots.current, nullptr);
++  EXPECT_EQ(slots.reported_epoch(), 0u);
++
++  // Session boundary promotes pending and releases superseded current; clear_all drains both.
++  auto s4 = std::make_shared<mock_att_t>(mock_att_t {13});
++  auto s5 = std::make_shared<mock_att_t>(mock_att_t {14});
++  slots.attach(s4, false);
++  slots.attach(s5, true);
++  EXPECT_EQ(slots.promote_pending_if_any(), s4);
++  EXPECT_TRUE(slots.is_current(s5));
++  EXPECT_EQ(slots.pending, nullptr);
++
++  auto s6 = std::make_shared<mock_att_t>(mock_att_t {15});
++  slots.attach(s6, true);
++  auto [end_p, end_c] = slots.clear_all();
++  EXPECT_EQ(end_p, s6);
++  EXPECT_EQ(end_c, s5);
++  EXPECT_EQ(slots.current, nullptr);
++  EXPECT_EQ(slots.pending, nullptr);
++}
++
++#endif
+-- 
+2.43.0
+

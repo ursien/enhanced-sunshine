@@ -1,0 +1,49 @@
+From 7defad21d7e9e9e990a8ff04d49ff3deca5c0e89 Mon Sep 17 00:00:00 2001
+From: Hydra Engineering <engineering@hydramultiseat.com>
+Date: Tue, 8 Dec 2026 18:00:00 +0100
+Subject: [PATCH] build(windows): build libvirtualhid's license client without
+ the broker config header
+
+windows_license.cpp is MIT, but lvh_windows_broker_config.hpp, which it
+includes only for the purchase and manage-account URLs, belongs to the
+source-available Windows broker. Define both URLs as empty instead, so
+the broker header is not part of the program.
+
+License status still comes from the installed broker, and the driver
+channel, driver-backed gamepads and HID keyboard/mouse are unchanged;
+only the purchase and account links in a reported license status are
+empty.
+---
+ .../src/platform/windows/windows_license.cpp             | 9 ++++++++-
+ 1 file changed, 8 insertions(+), 1 deletion(-)
+
+diff --git a/third-party/libvirtualhid/src/platform/windows/windows_license.cpp b/third-party/libvirtualhid/src/platform/windows/windows_license.cpp
+index f1825c1..c42032d 100644
+--- a/third-party/libvirtualhid/src/platform/windows/windows_license.cpp
++++ b/third-party/libvirtualhid/src/platform/windows/windows_license.cpp
+@@ -4,7 +4,6 @@
+  */
+ 
+ // local includes
+-#include "lvh_windows_broker_config.hpp"
+ #include "lvh_windows_broker_protocol.h"
+ #include "platform/windows/windows_broker_client.hpp"
+ 
+@@ -19,6 +18,14 @@
+ #include <utility>
+ 
+ namespace lvh {
++  namespace windows::broker_config {
++    // The broker's purchase and account URLs live in lvh_windows_broker_config.hpp, which is
++    // part of the source-available broker; without it they are empty. License status still
++    // comes from the installed broker.
++    inline constexpr std::string_view buy_url {};
++    inline constexpr std::string_view manage_account_url {};
++  }  // namespace windows::broker_config
++
+   namespace {
+ 
+     LicenseState license_state_from(std::uint32_t state) {
+-- 
+2.43.0
+

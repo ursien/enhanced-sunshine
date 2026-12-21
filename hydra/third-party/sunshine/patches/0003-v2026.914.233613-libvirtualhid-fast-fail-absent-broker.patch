@@ -1,0 +1,120 @@
+From 695291c095a492c0a1c7b3d717d6766d177b326e Mon Sep 17 00:00:00 2001
+From: Hydra Engineering <engineering@hydramultiseat.com>
+Date: Sun, 13 Dec 2026 21:00:00 +0100
+Subject: [PATCH] fix(windows): fast-fail libvirtualhid broker connect when
+ broker service is absent
+
+When LizardByte's optional libvirtualhid_broker Windows service is not
+installed or not running, connect_to_broker_pipe() retried CreateFileA()
+500 times with Sleep(10) (~7.8 s per call under the default 15.625 ms
+Windows timer tick), stalling Sunshine startup for ~24 s across three
+synchronous license queries before encoder probing and HTTP bind.
+
+Check SCM service state on the first ERROR_FILE_NOT_FOUND (zero overhead
+on the fast path when the broker pipe opens immediately, and full retry
+behavior preserved while the service is SERVICE_RUNNING or
+SERVICE_START_PENDING). Also skip broker license queries in main() and
+should_use_virtualhid_gamepads() when gamepad_driver is explicitly set
+to vigembus.
+---
+ src/main.cpp                                  |  4 +-
+ src/platform/windows/input.cpp                |  2 +-
+ .../windows/windows_broker_client.cpp         | 39 +++++++++++++++++--
+ 3 files changed, 39 insertions(+), 6 deletions(-)
+
+diff --git a/src/main.cpp b/src/main.cpp
+index f349a23..be78f57 100644
+--- a/src/main.cpp
++++ b/src/main.cpp
+@@ -288,7 +288,9 @@ int main(int argc, char *argv[]) {
+   }
+ 
+ #ifdef _WIN32
+-  config::select_all_gamepad_drivers_if_licensed(lvh::get_license_status().license.licensed());
++  if (config::input.gamepad_driver != config::GAMEPAD_DRIVER_VIGEMBUS) {
++    config::select_all_gamepad_drivers_if_licensed(lvh::get_license_status().license.licensed());
++  }
+ #endif
+ 
+   // Adding guard here first as it also performs recovery after crash,
+diff --git a/src/platform/windows/input.cpp b/src/platform/windows/input.cpp
+index 5eac499..0d53ddb 100644
+--- a/src/platform/windows/input.cpp
++++ b/src/platform/windows/input.cpp
+@@ -534,7 +534,7 @@ namespace platf {
+    * @return True when Virtual HID Driver gamepads are available and selected.
+    */
+   bool should_use_virtualhid_gamepads(const input_raw_t &raw) {
+-    if (!raw.virtualhid.runtime) {
++    if (!raw.virtualhid.runtime || config::input.gamepad_driver == config::GAMEPAD_DRIVER_VIGEMBUS) {
+       return false;
+     }
+ 
+diff --git a/third-party/libvirtualhid/src/platform/windows/windows_broker_client.cpp b/third-party/libvirtualhid/src/platform/windows/windows_broker_client.cpp
+index d05eb11..1b3a1bd 100644
+--- a/third-party/libvirtualhid/src/platform/windows/windows_broker_client.cpp
++++ b/third-party/libvirtualhid/src/platform/windows/windows_broker_client.cpp
+@@ -82,14 +82,49 @@ namespace lvh::detail::windows_broker {
+       return last_error == ERROR_SEM_TIMEOUT || last_error == ERROR_FILE_NOT_FOUND;
+     }
+ 
++    static UniqueServiceHandle make_unique_service_handle(SC_HANDLE handle) {
++      return {handle, &::CloseServiceHandle};
++    }
++
++    static bool broker_service_may_become_ready() {
++      auto service_manager = make_unique_service_handle(
++        ::OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT)
++      );
++      if (!service_manager) {
++        return false;
++      }
++
++      auto service = make_unique_service_handle(
++        ::OpenServiceW(service_manager.get(), broker_service_name, SERVICE_QUERY_STATUS)
++      );
++      if (!service) {
++        return false;
++      }
++
++      SERVICE_STATUS_PROCESS service_status {};
++      if (DWORD bytes_needed = 0; ::QueryServiceStatusEx(service.get(), SC_STATUS_PROCESS_INFO, std::bit_cast<LPBYTE>(std::as_writable_bytes(std::span {&service_status, 1}).data()), sizeof(service_status), &bytes_needed) == FALSE) {
++        return false;
++      }
++
++      return service_status.dwCurrentState == SERVICE_RUNNING || service_status.dwCurrentState == SERVICE_START_PENDING;
++    }
++
+     static UniqueHandle connect_to_broker_pipe() {
+       DWORD last_error = ERROR_FILE_NOT_FOUND;
++      bool checked_service = false;
+       for (auto attempt = 0U; attempt < pipe_wait_timeout / pipe_retry_interval; ++attempt) {
+         if (HANDLE pipe = open_broker_pipe(); pipe != INVALID_HANDLE_VALUE) {
+           return make_unique_handle(pipe);
+         }
+ 
+         last_error = ::GetLastError();
++        if (last_error == ERROR_FILE_NOT_FOUND && !checked_service) {
++          checked_service = true;
++          if (!broker_service_may_become_ready()) {
++            ::SetLastError(last_error);
++            return make_unique_handle(INVALID_HANDLE_VALUE);
++          }
++        }
+         if (!wait_to_retry_broker_pipe(last_error)) {
+           ::SetLastError(last_error);
+           return make_unique_handle(INVALID_HANDLE_VALUE);
+@@ -100,10 +135,6 @@ namespace lvh::detail::windows_broker {
+       return make_unique_handle(INVALID_HANDLE_VALUE);
+     }
+ 
+-    static UniqueServiceHandle make_unique_service_handle(SC_HANDLE handle) {
+-      return {handle, &::CloseServiceHandle};
+-    }
+-
+     static std::string windows_error_message(DWORD error_code) {
+       std::array<char, 1024> message_buffer {};
+       const auto message_size = ::FormatMessageA(
+-- 
+2.43.0
+
