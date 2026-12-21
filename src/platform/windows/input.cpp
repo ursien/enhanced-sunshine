@@ -534,7 +534,7 @@ namespace platf {
    * @return True when Virtual HID Driver gamepads are available and selected.
    */
   bool should_use_virtualhid_gamepads(const input_raw_t &raw) {
-    if (!raw.virtualhid.runtime) {
+    if (!raw.virtualhid.runtime || config::input.gamepad_driver == config::GAMEPAD_DRIVER_VIGEMBUS) {
       return false;
     }
 

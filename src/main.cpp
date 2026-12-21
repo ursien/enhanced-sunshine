@@ -288,7 +288,9 @@ int main(int argc, char *argv[]) {
   }
 
 #ifdef _WIN32
-  config::select_all_gamepad_drivers_if_licensed(lvh::get_license_status().license.licensed());
+  if (config::input.gamepad_driver != config::GAMEPAD_DRIVER_VIGEMBUS) {
+    config::select_all_gamepad_drivers_if_licensed(lvh::get_license_status().license.licensed());
+  }
 #endif
 
   // Adding guard here first as it also performs recovery after crash,
